@@ -12,7 +12,7 @@ class RoutingRefTest {
 
 	@Test
 	void routedWhenTargetGroupAndRuleAreSet() {
-		assertThat(new RoutingRef("tg", "rule", serviceId).routed()).isTrue();
+		assertThat(new RoutingRef("tg", "rule", serviceId, "http://demo.paas.local").routed()).isTrue();
 	}
 
 	@Test
@@ -25,9 +25,10 @@ class RoutingRefTest {
 
 	@Test
 	void rejectsHalfConfiguredOrBlankRouting() {
-		assertThatThrownBy(() -> new RoutingRef("tg", null, serviceId)).isInstanceOf(IllegalArgumentException.class);
-		assertThatThrownBy(() -> new RoutingRef(null, "rule", serviceId)).isInstanceOf(IllegalArgumentException.class);
-		assertThatThrownBy(() -> new RoutingRef(" ", "rule", serviceId)).isInstanceOf(IllegalArgumentException.class);
-		assertThatThrownBy(() -> new RoutingRef("tg", "rule", null)).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> new RoutingRef("tg", null, serviceId, "http://a")).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> new RoutingRef(null, "rule", serviceId, "http://a")).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> new RoutingRef("tg", "rule", serviceId, null)).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> new RoutingRef(" ", "rule", serviceId, "http://a")).isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> new RoutingRef("tg", "rule", null, "http://a")).isInstanceOf(IllegalArgumentException.class);
 	}
 }

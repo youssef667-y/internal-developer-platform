@@ -32,7 +32,9 @@ class ProviderConfigurationTests {
 						"provider.ecs.subnets=subnet-a,subnet-b",
 						"provider.ecs.security-groups=sg-tasks",
 						"provider.ecs.execution-role-arn=arn:aws:iam::000000000000:role/execution",
-						"provider.ecs.log-group=/mini-paas-dev/services")
+						"provider.ecs.log-group=/mini-paas-dev/services",
+						"provider.ecs.vpc-id=vpc-1",
+						"provider.ecs.listener-arn=arn:aws:elasticloadbalancing:eu-north-1:000000000000:listener/app/lb/1/2")
 				.run(context -> {
 					assertThat(context).hasSingleBean(ComputeProvider.class);
 					assertThat(context.getBean(ComputeProvider.class)).isInstanceOf(EcsComputeProvider.class);

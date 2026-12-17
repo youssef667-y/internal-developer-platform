@@ -194,6 +194,21 @@ class ControlPlaneApplicationTests {
 	}
 
 	@Test
+	void serviceNamesMustBeUsableAsHostNameLabels() {
+		for (String name : new String[] {"1starts-with-digit", "ends-with-hyphen-", "a".repeat(55)}) {
+			ResponseEntity<String> response = restTemplate.postForEntity(
+					"http://localhost:" + port + "/services",
+					json("""
+							{"name":"%s","image":"nginx:1.27","cpu":256,"memory":512,
+							"port":8080,"healthCheckPath":"/","replicas":1}
+							""".formatted(name)),
+					String.class);
+
+			assertThat(response.getStatusCode().value()).as(name).isEqualTo(400);
+		}
+	}
+
+	@Test
 	void revisionUpdatesAreRejectedByDatabase() throws Exception {
 		UUID serviceId = serviceId(createService("immutable-" + System.currentTimeMillis()));
 		UUID revisionId = jdbcTemplate.queryForObject(

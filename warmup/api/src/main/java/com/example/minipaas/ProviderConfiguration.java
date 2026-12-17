@@ -56,10 +56,14 @@ public class ProviderConfiguration {
 			@NotEmpty List<String> securityGroups,
 			@NotBlank String executionRoleArn,
 			@NotBlank String logGroup,
-			@DefaultValue("true") boolean assignPublicIp) {
+			@DefaultValue("true") boolean assignPublicIp,
+			@NotBlank String vpcId,
+			@NotBlank String listenerArn,
+			String baseDomain) {
 
 		EcsSettings toSettings() {
-			return new EcsSettings(region, cluster, subnets, securityGroups, executionRoleArn, logGroup, assignPublicIp);
+			return new EcsSettings(region, cluster, subnets, securityGroups, executionRoleArn, logGroup,
+					assignPublicIp, vpcId, listenerArn, baseDomain);
 		}
 	}
 }

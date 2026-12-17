@@ -14,6 +14,7 @@ public record ServiceResponse(
 		int replicas,
 		long generation,
 		long observedGeneration,
+		String url,
 		Instant createdAt,
 		Instant updatedAt) {
 
@@ -28,6 +29,7 @@ public record ServiceResponse(
 				service.getReplicas(),
 				service.getGeneration(),
 				service.getObservedGeneration(),
+				service.getUrl(),
 				service.getCreatedAt(),
 				service.getUpdatedAt());
 	}

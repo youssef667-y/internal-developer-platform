@@ -3,29 +3,30 @@ package com.example.minipaas.provider;
 import java.util.UUID;
 
 /**
- * Where a service receives traffic: its target group and listener rule. A service that is not
- * behind the load balancer has neither (see {@link #unrouted(UUID)}).
+ * Where a service receives traffic: its target group, listener rule and public URL. A service
+ * that is not behind the load balancer has none of them (see {@link #unrouted(UUID)}).
  */
-public record RoutingRef(String targetGroupArn, String listenerRuleArn, UUID serviceId) {
+public record RoutingRef(String targetGroupArn, String listenerRuleArn, UUID serviceId, String url) {
 
 	public RoutingRef {
 		if (serviceId == null) {
 			throw new IllegalArgumentException("serviceId is required");
 		}
-		if ((targetGroupArn == null) != (listenerRuleArn == null)) {
-			throw new IllegalArgumentException("target group and listener rule must be set together");
+		boolean anySet = targetGroupArn != null || listenerRuleArn != null || url != null;
+		boolean allSet = targetGroupArn != null && listenerRuleArn != null && url != null;
+		if (anySet && !allSet) {
+			throw new IllegalArgumentException("target group, listener rule and url must be set together");
 		}
-		if (targetGroupArn != null && (targetGroupArn.isBlank() || listenerRuleArn.isBlank())) {
+		if (allSet && (targetGroupArn.isBlank() || listenerRuleArn.isBlank() || url.isBlank())) {
 			throw new IllegalArgumentException("routing references must not be blank");
 		}
 	}
 
 	/**
-	 * A service without load balancer routing. Used until ALB routing exists (Phase 1, Day 6),
-	 * and later for workers.
+	 * A service without load balancer routing, such as a future worker.
 	 */
 	public static RoutingRef unrouted(UUID serviceId) {
-		return new RoutingRef(null, null, serviceId);
+		return new RoutingRef(null, null, serviceId, null);
 	}
 
 	public boolean routed() {

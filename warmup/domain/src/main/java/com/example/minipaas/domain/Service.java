@@ -60,6 +60,9 @@ public class Service {
 	@Column(nullable = false)
 	private Long version;
 
+	@Column(name = "url")
+	private String url;
+
 	@Column(name = "created_at", nullable = false)
 	private Instant createdAt;
 
@@ -147,6 +150,18 @@ public class Service {
 	public void markDeleted() {
 		this.observedGeneration = this.generation;
 		this.status = ServiceStatus.DELETED;
+		this.url = null;
+		this.updatedAt = Instant.now();
+	}
+
+	/**
+	 * Records where the service is reachable, as reported by the provider's routing.
+	 */
+	public void recordUrl(String url) {
+		if (isDeletingOrDeleted() || java.util.Objects.equals(this.url, url)) {
+			return;
+		}
+		this.url = url;
 		this.updatedAt = Instant.now();
 	}
 
@@ -161,6 +176,7 @@ public class Service {
 	public long getObservedGeneration() { return observedGeneration; }
 	public Instant getLockedUntil() { return lockedUntil; }
 	public Long getVersion() { return version; }
+	public String getUrl() { return url; }
 	public Instant getCreatedAt() { return createdAt; }
 	public Instant getUpdatedAt() { return updatedAt; }
 }

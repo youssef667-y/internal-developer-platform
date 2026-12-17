@@ -118,15 +118,16 @@ public class ReconcilerEngine {
 		}
 
 		Work work = null;
+		RoutingRef routing = null;
 		RuntimeException failure = null;
 		try {
 			work = transactions.execute(status -> prepare(serviceId));
-			converge(work);
+			routing = converge(work);
 		} catch (RuntimeException exception) {
 			failure = exception;
 		}
 
-		recordWithRetry(serviceId, leaseToken, work, failure);
+		recordWithRetry(serviceId, leaseToken, work, routing, failure);
 		return true;
 	}
 
@@ -169,10 +170,13 @@ public class ReconcilerEngine {
 				deployment == null ? null : deployment.getId());
 	}
 
-	private void converge(Work work) {
+	/**
+	 * @return the service's routing, or null for a teardown
+	 */
+	private RoutingRef converge(Work work) {
 		if (work.teardown()) {
 			computeProvider.deleteService(work.spec());
-			return;
+			return null;
 		}
 
 		TaskDefinitionRef taskDefinition = computeProvider.ensureTaskDefinition(work.spec(), work.revision());
@@ -182,17 +186,19 @@ public class ReconcilerEngine {
 		if (!observed.deploymentComplete()) {
 			throw new IllegalStateException("Provider did not report a healthy deployment");
 		}
+		return routing;
 	}
 
 	/**
 	 * Records the outcome. A conflicting API write rolls the attempt back; the next attempt
 	 * re-reads the service, so the API's newer desired state is kept.
 	 */
-	private void recordWithRetry(UUID serviceId, UUID leaseToken, Work work, RuntimeException failure) {
+	private void recordWithRetry(
+			UUID serviceId, UUID leaseToken, Work work, RoutingRef routing, RuntimeException failure) {
 		for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
 			try {
 				transactions.executeWithoutResult(status -> {
-					record(serviceId, leaseToken, work, failure);
+					record(serviceId, leaseToken, work, routing, failure);
 					// Flush inside the callback so a version conflict surfaces here, translated.
 					serviceRepository.flush();
 				});
@@ -205,7 +211,7 @@ public class ReconcilerEngine {
 				serviceId);
 	}
 
-	private void record(UUID serviceId, UUID leaseToken, Work work, RuntimeException failure) {
+	private void record(UUID serviceId, UUID leaseToken, Work work, RoutingRef routing, RuntimeException failure) {
 		if (!releaseLease(serviceId, leaseToken, failure != null)) {
 			log.warn("Lease on service {} was taken over by another reconciler; discarding this result", serviceId);
 			return;
@@ -222,6 +228,7 @@ public class ReconcilerEngine {
 				service.markDeleted();
 			} else {
 				service.markObserved(work.generation());
+				service.recordUrl(routing.url());
 				if (deployment != null) {
 					deployment.succeed();
 				}

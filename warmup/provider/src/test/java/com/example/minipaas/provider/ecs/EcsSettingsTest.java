@@ -14,6 +14,14 @@ class EcsSettingsTest {
 
 		assertThat(settings.logGroup()).isEqualTo("/mini-paas-dev/services");
 		assertThat(settings.hasRegion()).isTrue();
+		assertThat(settings.baseDomain()).isEqualTo("paas.local");
+	}
+
+	@Test
+	void rejectsAnInvalidBaseDomain() {
+		assertThatThrownBy(() -> new EcsSettings("eu-north-1", "cluster", List.of("subnet"), List.of("sg"), "role",
+				"/logs", true, "vpc", "listener", "not a domain"))
+				.isInstanceOf(IllegalArgumentException.class);
 	}
 
 	@Test
@@ -26,14 +34,14 @@ class EcsSettingsTest {
 
 	@Test
 	void requiresSubnetsAndSecurityGroups() {
-		assertThatThrownBy(() -> new EcsSettings("eu-north-1", "cluster", List.of(), List.of("sg"), "role", "/logs", true))
+		assertThatThrownBy(() -> new EcsSettings("eu-north-1", "cluster", List.of(), List.of("sg"), "role", "/logs", true, "vpc", "listener", null))
 				.isInstanceOf(IllegalArgumentException.class);
-		assertThatThrownBy(() -> new EcsSettings("eu-north-1", "cluster", List.of("subnet"), List.of(), "role", "/logs", true))
+		assertThatThrownBy(() -> new EcsSettings("eu-north-1", "cluster", List.of("subnet"), List.of(), "role", "/logs", true, "vpc", "listener", null))
 				.isInstanceOf(IllegalArgumentException.class);
 	}
 
 	private static EcsSettings settings(String logGroup) {
 		return new EcsSettings("eu-north-1", "mini-paas-dev", List.of("subnet-a"), List.of("sg-tasks"),
-				"arn:aws:iam::000000000000:role/execution", logGroup, true);
+				"arn:aws:iam::000000000000:role/execution", logGroup, true, "vpc-1", "arn:listener", null);
 	}
 }

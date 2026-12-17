@@ -75,6 +75,8 @@ class ReconcilerEngineTests {
 
 		assertThat(status(serviceId)).isEqualTo("RUNNING");
 		assertThat(observedGeneration(serviceId)).isEqualTo(1L);
+		assertThat(jdbcTemplate.queryForObject("select url from services where id = ?", String.class, serviceId))
+				.matches("http://converge-\\d+\\.fake\\.local");
 		assertThat(lockedUntil(serviceId)).isNull();
 		assertThat(leaseToken(serviceId)).isNull();
 		assertThat(provider.observe(spec(serviceId)).deploymentComplete()).isTrue();

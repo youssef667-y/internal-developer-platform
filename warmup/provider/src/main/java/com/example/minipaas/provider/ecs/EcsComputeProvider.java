@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -38,6 +39,7 @@ import software.amazon.awssdk.services.ecs.model.DescribeTaskDefinitionRequest;
 import software.amazon.awssdk.services.ecs.model.DescribeTaskDefinitionResponse;
 import software.amazon.awssdk.services.ecs.model.KeyValuePair;
 import software.amazon.awssdk.services.ecs.model.LaunchType;
+import software.amazon.awssdk.services.ecs.model.LoadBalancer;
 import software.amazon.awssdk.services.ecs.model.LogConfiguration;
 import software.amazon.awssdk.services.ecs.model.LogDriver;
 import software.amazon.awssdk.services.ecs.model.NetworkConfiguration;
@@ -52,6 +54,7 @@ import software.amazon.awssdk.services.ecs.model.TaskDefinition;
 import software.amazon.awssdk.services.ecs.model.TaskDefinitionField;
 import software.amazon.awssdk.services.ecs.model.TransportProtocol;
 import software.amazon.awssdk.services.ecs.model.UpdateServiceRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
 
 /**
  * Runs services as ECS Fargate services.
@@ -61,8 +64,7 @@ import software.amazon.awssdk.services.ecs.model.UpdateServiceRequest;
  * {@code managed-by=paas}, {@code tenant} and {@code service}; the provider refuses to touch a
  * resource with that name that another service owns.
  *
- * <p>Phase 1 scope: task definitions, ECS services, observation and a forced delete. Load balancer
- * routing arrives on Day 6; until then services run without a load balancer.
+ * <p>Each service is reachable through the shared ALB by its host name (see {@link AlbRouter}).
  */
 public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 
@@ -76,20 +78,25 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 	private static final String STATUS_ACTIVE = "ACTIVE";
 	private static final String STATUS_DRAINING = "DRAINING";
 	private static final String TASK_DEFINITION_NOT_FOUND = "Unable to describe task definition";
+	private static final int HEALTH_CHECK_GRACE_PERIOD_SECONDS = 30;
 
 	private final EcsClient ecs;
+	private final ElasticLoadBalancingV2Client elb;
+	private final AlbRouter router;
 	private final EcsSettings settings;
 	private final String region;
 
 	/**
-	 * Builds an ECS client from the default credential chain (for example {@code AWS_PROFILE}).
+	 * Builds the AWS clients from the default credential chain (for example {@code AWS_PROFILE}).
 	 */
 	public EcsComputeProvider(EcsSettings settings) {
-		this(buildClient(settings), settings);
+		this(buildEcsClient(settings), buildElbClient(settings), settings);
 	}
 
-	public EcsComputeProvider(EcsClient ecs, EcsSettings settings) {
+	public EcsComputeProvider(EcsClient ecs, ElasticLoadBalancingV2Client elb, EcsSettings settings) {
 		this.ecs = ecs;
+		this.elb = elb;
+		this.router = new AlbRouter(elb, settings);
 		this.settings = settings;
 		this.region = settings.hasRegion() ? settings.region() : ecs.serviceClientConfiguration().region().id();
 	}
@@ -115,12 +122,9 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		});
 	}
 
-	/**
-	 * Day 5: services are not yet behind the load balancer.
-	 */
 	@Override
 	public RoutingRef ensureRouting(ServiceSpec spec) {
-		return RoutingRef.unrouted(spec.serviceId());
+		return call(ProviderOperation.ENSURE_ROUTING, () -> router.ensure(spec));
 	}
 
 	@Override
@@ -131,17 +135,15 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		if (!spec.serviceId().equals(taskDefinition.serviceId()) || !spec.serviceId().equals(routing.serviceId())) {
 			throw new IllegalArgumentException("provider references must belong to the service");
 		}
-		if (routing.routed()) {
-			throw new IllegalArgumentException("load balancer routing is not supported until Day 6");
-		}
 
 		ProviderOperation operation = ProviderOperation.ENSURE_SERVICE;
 		String name = resourceName(spec);
 		String taskDefinitionId = taskDefinition.family() + ":" + taskDefinition.revision();
+		List<LoadBalancer> loadBalancers = loadBalancers(spec, routing);
 		run(operation, () -> {
 			Optional<Service> existing = describeService(name);
 			if (existing.isEmpty() || !isLive(existing.get())) {
-				ecs.createService(createServiceRequest(name, spec, taskDefinitionId, replicas));
+				ecs.createService(createServiceRequest(name, spec, taskDefinitionId, replicas, loadBalancers));
 				return;
 			}
 
@@ -152,13 +154,21 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 			}
 			boolean sameTaskDefinition = current.taskDefinition() != null
 					&& current.taskDefinition().endsWith("/" + taskDefinitionId);
-			if (!sameTaskDefinition || current.desiredCount() != replicas) {
-				ecs.updateService(UpdateServiceRequest.builder()
+			boolean sameLoadBalancers = loadBalancerKeys(current.loadBalancers()).equals(loadBalancerKeys(loadBalancers));
+			if (!sameTaskDefinition || current.desiredCount() != replicas || !sameLoadBalancers) {
+				UpdateServiceRequest.Builder update = UpdateServiceRequest.builder()
 						.cluster(settings.cluster())
 						.service(name)
 						.taskDefinition(taskDefinitionId)
-						.desiredCount(replicas)
-						.build());
+						.desiredCount(replicas);
+				if (!sameLoadBalancers) {
+					// Attaches (or moves) the target group on a running service.
+					update.loadBalancers(loadBalancers);
+					if (!loadBalancers.isEmpty()) {
+						update.healthCheckGracePeriodSeconds(HEALTH_CHECK_GRACE_PERIOD_SECONDS);
+					}
+				}
+				ecs.updateService(update.build());
 			}
 		});
 	}
@@ -187,13 +197,15 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 					current.desiredCount(),
 					current.runningCount(),
 					parseTaskDefinition(current.taskDefinition(), spec),
-					RoutingRef.unrouted(spec.serviceId()));
+					// Routing is ensured, not observed: ECS knows the target group, not the rule.
+					null);
 		});
 	}
 
 	/**
-	 * Deletes the ECS service, stopping its tasks. Deregistering task definitions and waiting for
-	 * the service to drain belong to the Day 8 teardown.
+	 * Deletes the ECS service (stopping its tasks), then its listener rule and target group. While
+	 * the service drains, AWS refuses to delete the target group; the call fails and the reconciler
+	 * retries it.
 	 */
 	@Override
 	public void deleteService(ServiceSpec spec) {
@@ -201,21 +213,22 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		String name = resourceName(spec);
 		run(operation, () -> {
 			Optional<Service> existing = describeService(name);
-			if (existing.isEmpty() || !STATUS_ACTIVE.equals(existing.get().status())) {
-				return;
+			if (existing.isPresent() && STATUS_ACTIVE.equals(existing.get().status())) {
+				requireOwnedBy(spec, tagMap(existing.get().tags()), operation, "ECS service " + name);
+				ecs.deleteService(DeleteServiceRequest.builder()
+						.cluster(settings.cluster())
+						.service(name)
+						.force(true)
+						.build());
 			}
-			requireOwnedBy(spec, tagMap(existing.get().tags()), operation, "ECS service " + name);
-			ecs.deleteService(DeleteServiceRequest.builder()
-					.cluster(settings.cluster())
-					.service(name)
-					.force(true)
-					.build());
+			router.delete(spec);
 		});
 	}
 
 	@Override
 	public void close() {
 		ecs.close();
+		elb.close();
 	}
 
 	static String resourceName(ServiceSpec spec) {
@@ -290,9 +303,26 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 				.build();
 	}
 
+	private static List<LoadBalancer> loadBalancers(ServiceSpec spec, RoutingRef routing) {
+		if (!routing.routed()) {
+			return List.of();
+		}
+		return List.of(LoadBalancer.builder()
+				.targetGroupArn(routing.targetGroupArn())
+				.containerName(CONTAINER_NAME)
+				.containerPort(spec.port())
+				.build());
+	}
+
+	private static Set<String> loadBalancerKeys(List<LoadBalancer> loadBalancers) {
+		return loadBalancers.stream()
+				.map(lb -> lb.targetGroupArn() + "|" + lb.containerName() + "|" + lb.containerPort())
+				.collect(Collectors.toSet());
+	}
+
 	private CreateServiceRequest createServiceRequest(
-			String name, ServiceSpec spec, String taskDefinitionId, int replicas) {
-		return CreateServiceRequest.builder()
+			String name, ServiceSpec spec, String taskDefinitionId, int replicas, List<LoadBalancer> loadBalancers) {
+		CreateServiceRequest.Builder request = CreateServiceRequest.builder()
 				.cluster(settings.cluster())
 				.serviceName(name)
 				.taskDefinition(taskDefinitionId)
@@ -315,7 +345,11 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 				.enableECSManagedTags(true)
 				.propagateTags(PropagateTags.SERVICE)
 				.tags(ownerTags(spec))
-				.build();
+				.loadBalancers(loadBalancers);
+		if (!loadBalancers.isEmpty()) {
+			request.healthCheckGracePeriodSeconds(HEALTH_CHECK_GRACE_PERIOD_SECONDS);
+		}
+		return request.build();
 	}
 
 	private static List<Tag> ownerTags(ServiceSpec spec) {
@@ -387,9 +421,18 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		return exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
 	}
 
-	private static EcsClient buildClient(EcsSettings settings) {
+	// Standard retry mode retries throttling and transient errors with jittered backoff.
+	private static EcsClient buildEcsClient(EcsSettings settings) {
 		EcsClientBuilder builder = EcsClient.builder()
-				// Standard mode retries throttling and transient errors with jittered backoff.
+				.overrideConfiguration(configuration -> configuration.retryStrategy(RetryMode.STANDARD));
+		if (settings.hasRegion()) {
+			builder.region(Region.of(settings.region()));
+		}
+		return builder.build();
+	}
+
+	private static ElasticLoadBalancingV2Client buildElbClient(EcsSettings settings) {
+		var builder = ElasticLoadBalancingV2Client.builder()
 				.overrideConfiguration(configuration -> configuration.retryStrategy(RetryMode.STANDARD));
 		if (settings.hasRegion()) {
 			builder.region(Region.of(settings.region()));

@@ -51,10 +51,28 @@ $env:PROVIDER_ECS_SUBNETS = $tf.public_subnet_ids.value -join ","
 $env:PROVIDER_ECS_SECURITY_GROUPS = $tf.task_security_group_id.value
 $env:PROVIDER_ECS_EXECUTION_ROLE_ARN = $tf.execution_role_arn.value
 $env:PROVIDER_ECS_LOG_GROUP = $tf.services_log_group_name.value
+$env:PROVIDER_ECS_VPC_ID = $tf.vpc_id.value
+$env:PROVIDER_ECS_LISTENER_ARN = $tf.alb_listener_arn.value
+# Optional, default paas.local:
+# $env:PROVIDER_ECS_BASE_DOMAIN = "paas.example.com"
 .\gradlew.bat :api:bootRun
 ```
 
-A service is created as the ECS service `paas-{first 8 characters of the tenant id}-{name}`, for example `paas-00000000-demo`, running a task definition of the same family. Until Day 6 adds load balancer routing, tasks are not reachable; check them with:
+In Git Bash, set `MSYS2_ENV_CONV_EXCL=PROVIDER_` first: otherwise the shell rewrites `/mini-paas-dev/services` into a Windows path before Java sees it, and the control plane refuses to start with an invalid log group name.
+
+A service is created as:
+
+- the ECS service `paas-{first 8 characters of the tenant id}-{name}`, for example `paas-00000000-demo`, running a task definition of the same family;
+- a target group `paas-{27 hex digits of the service id}` (IP targets, the service's health check path);
+- a rule on the shared ALB listener forwarding the host `{name}-{tenant short}.{base domain}` to it, for example `demo-00000000.paas.local`.
+
+The API reports that address as `url` once the service is running. `paas.local` is not a real domain, so send the host header to the ALB yourself:
+
+```powershell
+curl.exe -H "Host: demo-00000000.paas.local" "http://$($tf.alb_dns_name.value)/"
+```
+
+A host with no service behind it gets the listener's 404. Check the ECS side with:
 
 ```powershell
 aws ecs describe-services --cluster $env:PROVIDER_ECS_CLUSTER --services paas-00000000-demo `
@@ -75,7 +93,7 @@ Flyway applies migrations from `api/src/main/resources/db/migration`. Hibernate 
 
 ## Service API
 
-Start the application, then create a service. `cpu` and `memory` must be a combination Fargate supports, for example 256 with 512, 1024 or 2048:
+Start the application, then create a service. The name becomes part of a host name, so it must start with a letter, use only `a-z`, `0-9` and `-`, and be at most 54 characters. `cpu` and `memory` must be a combination Fargate supports, for example 256 with 512, 1024 or 2048:
 
 ```powershell
 $body = @{

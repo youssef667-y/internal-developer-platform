@@ -46,6 +46,13 @@ import software.amazon.awssdk.services.ecs.model.Service;
 import software.amazon.awssdk.services.ecs.model.Tag;
 import software.amazon.awssdk.services.ecs.model.TaskDefinition;
 import software.amazon.awssdk.services.ecs.model.UpdateServiceRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DeleteRuleRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DeleteTargetGroupRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeRulesRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeRulesResponse;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTargetGroupsRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.TargetGroupNotFoundException;
 
 class EcsComputeProviderTest {
 
@@ -60,9 +67,15 @@ class EcsComputeProviderTest {
 			List.of("sg-tasks"),
 			"arn:aws:iam::000000000000:role/mini-paas-dev-ecs-execution",
 			"/mini-paas-dev/services",
-			true);
+			true,
+			"vpc-1",
+			"arn:aws:elasticloadbalancing:eu-north-1:000000000000:listener/app/mini-paas-dev/1/2",
+			null);
+	private static final String TARGET_GROUP_ARN =
+			"arn:aws:elasticloadbalancing:eu-north-1:000000000000:targetgroup/paas-abc/1";
 
 	private EcsClient ecs;
+	private ElasticLoadBalancingV2Client elb;
 	private EcsComputeProvider provider;
 	private Revision revision;
 	private ServiceSpec spec;
@@ -70,7 +83,11 @@ class EcsComputeProviderTest {
 	@BeforeEach
 	void setUp() {
 		ecs = mock(EcsClient.class);
-		provider = new EcsComputeProvider(ecs, SETTINGS);
+		elb = mock(ElasticLoadBalancingV2Client.class);
+		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(DescribeRulesResponse.builder().build());
+		when(elb.describeTargetGroups(any(DescribeTargetGroupsRequest.class)))
+				.thenThrow(TargetGroupNotFoundException.builder().message("not found").build());
+		provider = new EcsComputeProvider(ecs, elb, SETTINGS);
 		com.example.minipaas.domain.Service service = new com.example.minipaas.domain.Service(TENANT_ID, "demo", 1);
 		revision = new Revision(service, 1, "nginx:1.27", 256, 512, 8080, "/",
 				Map.of("MODE", "dev", "API_URL", "http://example"));
@@ -254,7 +271,6 @@ class EcsComputeProviderTest {
 
 		assertThat(observed.deploymentComplete()).isTrue();
 		assertThat(observed.taskDefinition()).isEqualTo(new TaskDefinitionRef(FAMILY, "7", spec.serviceId()));
-		assertThat(observed.routing().routed()).isFalse();
 	}
 
 	@Test
@@ -288,6 +304,55 @@ class EcsComputeProviderTest {
 		provider.deleteService(spec);
 
 		verify(ecs, never()).deleteService(any(DeleteServiceRequest.class));
+		verify(elb, never()).deleteRule(any(DeleteRuleRequest.class));
+		verify(elb, never()).deleteTargetGroup(any(DeleteTargetGroupRequest.class));
+	}
+
+	@Test
+	void createsServiceBehindTheTargetGroup() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(missingService());
+
+		provider.ensureService(spec, taskDefinition(1), routed(), 1);
+
+		ArgumentCaptor<CreateServiceRequest> request = ArgumentCaptor.forClass(CreateServiceRequest.class);
+		verify(ecs).createService(request.capture());
+		assertThat(request.getValue().loadBalancers()).singleElement().satisfies(lb -> {
+			assertThat(lb.targetGroupArn()).isEqualTo(TARGET_GROUP_ARN);
+			assertThat(lb.containerName()).isEqualTo("app");
+			assertThat(lb.containerPort()).isEqualTo(8080);
+		});
+		assertThat(request.getValue().healthCheckGracePeriodSeconds()).isEqualTo(30);
+	}
+
+	@Test
+	void attachesTheTargetGroupToARunningServiceWithoutOne() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class)))
+				.thenReturn(existing(ecsService("ACTIVE", 1, 1, 1, DeploymentRolloutState.COMPLETED, spec.serviceId())));
+
+		provider.ensureService(spec, taskDefinition(1), routed(), 1);
+
+		ArgumentCaptor<UpdateServiceRequest> request = ArgumentCaptor.forClass(UpdateServiceRequest.class);
+		verify(ecs).updateService(request.capture());
+		assertThat(request.getValue().loadBalancers()).singleElement()
+				.satisfies(lb -> assertThat(lb.targetGroupArn()).isEqualTo(TARGET_GROUP_ARN));
+	}
+
+	@Test
+	void leavesServiceAlreadyBehindTheTargetGroupUnchanged() {
+		Service routedService = ecsService("ACTIVE", 1, 1, 1, DeploymentRolloutState.COMPLETED, spec.serviceId())
+				.toBuilder()
+				.loadBalancers(software.amazon.awssdk.services.ecs.model.LoadBalancer.builder()
+						.targetGroupArn(TARGET_GROUP_ARN).containerName("app").containerPort(8080).build())
+				.build();
+		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(existing(routedService));
+
+		provider.ensureService(spec, taskDefinition(1), routed(), 1);
+
+		verify(ecs, never()).updateService(any(UpdateServiceRequest.class));
+	}
+
+	private RoutingRef routed() {
+		return new RoutingRef(TARGET_GROUP_ARN, "arn:rule", spec.serviceId(), "http://demo-00000000.paas.local");
 	}
 
 	@Test
@@ -302,11 +367,6 @@ class EcsComputeProviderTest {
 		assertThatThrownBy(() -> provider.observe(spec))
 				.isInstanceOf(ProviderFailure.class)
 				.hasMessage("OBSERVE failed: ThrottlingException: Rate exceeded");
-	}
-
-	@Test
-	void routingIsNotProvisionedBeforeDaySix() {
-		assertThat(provider.ensureRouting(spec).routed()).isFalse();
 	}
 
 	private TaskDefinitionRef taskDefinition(int ecsRevision) {

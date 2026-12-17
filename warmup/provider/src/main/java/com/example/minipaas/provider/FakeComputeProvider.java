@@ -37,7 +37,8 @@ public class FakeComputeProvider implements ComputeProvider {
 		return routings.computeIfAbsent(spec.serviceId(), serviceId -> new RoutingRef(
 				"fake:target-group:" + serviceId,
 				"fake:listener-rule:" + serviceId,
-				serviceId));
+				serviceId,
+				"http://" + spec.name() + ".fake.local"));
 	}
 
 	@Override
