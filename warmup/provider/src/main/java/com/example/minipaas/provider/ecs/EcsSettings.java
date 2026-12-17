@@ -1,6 +1,7 @@
 package com.example.minipaas.provider.ecs;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Shared platform infrastructure the ECS provider deploys into. The values come from the
@@ -27,6 +28,10 @@ public record EcsSettings(
 		requireText(cluster, "cluster");
 		requireText(executionRoleArn, "executionRoleArn");
 		requireText(logGroup, "logGroup");
+		if (!LOG_GROUP_NAME.matcher(logGroup).matches()) {
+			// Caught here, at startup, instead of failing every task definition registration.
+			throw new IllegalArgumentException("logGroup '" + logGroup + "' is not a valid CloudWatch Logs group name");
+		}
 		if (subnets == null || subnets.isEmpty()) {
 			throw new IllegalArgumentException("at least one subnet is required");
 		}
@@ -36,6 +41,8 @@ public record EcsSettings(
 		subnets = List.copyOf(subnets);
 		securityGroups = List.copyOf(securityGroups);
 	}
+
+	private static final Pattern LOG_GROUP_NAME = Pattern.compile("[._/#A-Za-z0-9-]{1,512}");
 
 	boolean hasRegion() {
 		return region != null && !region.isBlank();
