@@ -37,6 +37,34 @@ DB_PASSWORD=mini_paas_dev
 
 Override them with environment variables when running outside local development.
 
+## Running against AWS ECS
+
+By default the control plane uses an in-memory fake provider and never calls AWS. To deploy to ECS Fargate, apply the Terraform foundation (`infra/README.md`) and export its outputs:
+
+```powershell
+$tf = terraform -chdir=..\infra\environments\dev output -json | ConvertFrom-Json
+$env:AWS_PROFILE = "mini-paas-sandbox"
+$env:PROVIDER_TYPE = "ecs"
+$env:PROVIDER_ECS_REGION = "eu-north-1"
+$env:PROVIDER_ECS_CLUSTER = $tf.ecs_cluster_name.value
+$env:PROVIDER_ECS_SUBNETS = $tf.public_subnet_ids.value -join ","
+$env:PROVIDER_ECS_SECURITY_GROUPS = $tf.task_security_group_id.value
+$env:PROVIDER_ECS_EXECUTION_ROLE_ARN = $tf.execution_role_arn.value
+$env:PROVIDER_ECS_LOG_GROUP = $tf.services_log_group_name.value
+.\gradlew.bat :api:bootRun
+```
+
+A service is created as the ECS service `paas-{first 8 characters of the tenant id}-{name}`, for example `paas-00000000-demo`, running a task definition of the same family. Until Day 6 adds load balancer routing, tasks are not reachable; check them with:
+
+```powershell
+aws ecs describe-services --cluster $env:PROVIDER_ECS_CLUSTER --services paas-00000000-demo `
+  --query "services[0].{status:status,running:runningCount,desired:desiredCount,rollout:deployments[0].rolloutState}"
+```
+
+Known Phase 1 limitation until Day 7: the reconciler observes ECS once per pass, and a Fargate rollout takes a minute or two. A new deployment is therefore first recorded as `FAILED` with the service `DEGRADED` ("Provider did not report a healthy deployment"), then retried with backoff until the rollout completes, when it becomes `SUCCEEDED` and `RUNNING`.
+
+Delete services through the API before running `terraform destroy`.
+
 Health check:
 
 ```text
@@ -47,7 +75,7 @@ Flyway applies migrations from `api/src/main/resources/db/migration`. Hibernate 
 
 ## Service API
 
-Start the application, then create a service:
+Start the application, then create a service. `cpu` and `memory` must be a combination Fargate supports, for example 256 with 512, 1024 or 2048:
 
 ```powershell
 $body = @{
@@ -121,7 +149,7 @@ Invoke-RestMethod `
 - `api`: REST controllers, DTOs, validation, and application services
 - `domain`: JPA entities and repository ports
 - `reconciler`: desired-state reconciliation
-- `provider`: the `ComputeProvider` abstraction and the in-memory `FakeComputeProvider`; the AWS implementation comes in later Phase 1 days
+- `provider`: the `ComputeProvider` abstraction, the in-memory `FakeComputeProvider`, and `EcsComputeProvider` (task definitions and ECS services; load balancer routing arrives on Day 6)
 
 The API does not call AWS directly. It records desired state in PostgreSQL for the reconciler.
 
