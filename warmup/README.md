@@ -79,7 +79,7 @@ aws ecs describe-services --cluster $env:PROVIDER_ECS_CLUSTER --services paas-00
   --query "services[0].{status:status,running:runningCount,desired:desiredCount,rollout:deployments[0].rolloutState}"
 ```
 
-A Fargate rollout takes one to three minutes: the service is `DEPLOYING` meanwhile, then `RUNNING`. A broken image takes longer to fail, because ECS retries the image pull for each task until the circuit breaker trips (three failed tasks, about ten minutes); the previous revision keeps serving throughout.
+A Fargate rollout takes one to three minutes: the service is `DEPLOYING` meanwhile, then `RUNNING`. A broken image takes longer to fail, because ECS keeps starting tasks until its deployment circuit breaker trips: measured at about 5.5 minutes for a container that exits at once (`samples/broken`) and about 17 minutes for an image that cannot be pulled. The previous revision keeps serving throughout.
 
 Delete services through the API before running `terraform destroy`.
 
@@ -167,7 +167,7 @@ Invoke-RestMethod `
 - `api`: REST controllers, DTOs, validation, and application services
 - `domain`: JPA entities and repository ports
 - `reconciler`: desired-state reconciliation
-- `provider`: the `ComputeProvider` abstraction, the in-memory `FakeComputeProvider`, and `EcsComputeProvider` (task definitions and ECS services; load balancer routing arrives on Day 6)
+- `provider`: the `ComputeProvider` abstraction, the in-memory `FakeComputeProvider`, and `EcsComputeProvider` (task definitions, ECS services, and ALB target groups and listener rules)
 
 The API does not call AWS directly. It records desired state in PostgreSQL for the reconciler.
 
@@ -175,8 +175,8 @@ The API does not call AWS directly. It records desired state in PostgreSQL for t
 
 Each service is reconciled in three steps, so no database transaction is open while the provider works:
 
-1. **Claim:** a short transaction takes a 30-second lease (`locked_until` plus a random `lease_token`) and commits it.
-2. **Work:** idempotent provider calls, outside any transaction.
+1. **Claim:** a short transaction takes a 60-second lease (`locked_until` plus a random `lease_token`) and commits it.
+2. **Work:** idempotent provider calls, outside any transaction. Before each call that changes AWS the lease is renewed with its token; if another instance took it over meanwhile, the pass stops there. AWS SDK calls are bounded at 15 seconds, so one step cannot outlive the lease.
 3. **Record:** a short transaction releases the lease only if the token still matches, then writes the outcome.
 
 Two loops drive it (`ReconcilerScheduler`): every `RECONCILER_PENDING_INTERVAL` (5s) the services whose desired state changed or whose rollout is under way, and every `RECONCILER_RESYNC_INTERVAL` (60s) all services, which also corrects drift. `RECONCILER_SCHEDULING_ENABLED=false` turns both off. Several control plane instances can run at once: each service is leased before it is touched.

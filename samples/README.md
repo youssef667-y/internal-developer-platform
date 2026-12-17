@@ -36,12 +36,15 @@ $alb = terraform -chdir=infra\environments\dev output -raw alb_dns_name
 curl.exe -H "Host: hello-00000000.paas.local" "http://$alb/"
 
 # 2. Deploy the broken sample: the deployment fails, the first version keeps answering.
-$broken = @{ image = "${repo}:broken"; cpu = 256; memory = 512; port = 8080; healthCheckPath = "/health" } | ConvertTo-Json
+# A deploy describes the whole new revision, replicas included.
+$broken = @{ image = "${repo}:broken"; cpu = 256; memory = 512; port = 8080; healthCheckPath = "/health"; replicas = 1 } | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri "http://localhost:8080/services/$($svc.id)/deploy" -ContentType application/json -Body $broken
 Invoke-RestMethod "http://localhost:8080/services/$($svc.id)/deployments"
 
 # 3. Delete the ECS service by hand: the next resync recreates it.
 aws ecs delete-service --cluster mini-paas-dev --service paas-00000000-hello --force
 ```
+
+The full demo script, with what to expect at each step and how long it takes, is in [`docs/runbooks/demo.md`](../docs/runbooks/demo.md).
 
 Run the samples locally with `docker run --rm -p 8080:8080 -e MESSAGE=local <image>`.
