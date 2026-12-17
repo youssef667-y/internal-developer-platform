@@ -52,3 +52,21 @@ variable "state_bucket_name" {
   description = "S3 bucket of the remote state (see infra/bootstrap), so the CI role can read it. Empty while state is local."
   default     = ""
 }
+
+variable "ui_urls" {
+  type        = list(string)
+  description = "Origins of the React UI, used as Cognito callback and sign-out URLs."
+  default     = ["http://localhost:5173/"]
+}
+
+variable "tenants" {
+  type        = list(string)
+  description = "Tenant (team) names; each gets a Cognito group tenant-<name>."
+  default     = ["dev"]
+}
+
+variable "allow_cli_password_auth" {
+  type        = bool
+  description = "Allow fetching a token from a terminal with USER_PASSWORD_AUTH (demos and scripts)."
+  default     = true
+}

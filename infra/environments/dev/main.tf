@@ -47,6 +47,17 @@ module "iam" {
   tags                                 = local.common_tags
 }
 
+module "cognito" {
+  source = "../../modules/cognito"
+
+  name                    = "${var.project_name}-${var.environment}"
+  callback_urls           = var.ui_urls
+  logout_urls             = var.ui_urls
+  tenants                 = var.tenants
+  allow_cli_password_auth = var.allow_cli_password_auth
+  tags                    = local.common_tags
+}
+
 module "budget" {
   source = "../../modules/budget"
 

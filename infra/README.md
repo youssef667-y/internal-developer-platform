@@ -50,6 +50,23 @@ terraform destroy
 
 Deleting a service through the API removes its ECS service, listener rule and target group and deregisters its task definitions; the service is `DELETED` only once all of that is gone.
 
+## Users and teams (Cognito)
+
+The `cognito` module creates the user pool the platform signs in with, an app client for the UI (authorization code with PKCE), the role groups `admin`, `developer` and `viewer`, and a `tenant-<name>` group per entry in `tenants` (default `["dev"]`). Self sign-up is off: an operator invites each user and puts them in **one role group and one tenant group**:
+
+```powershell
+$pool = terraform output -raw cognito_user_pool_id
+aws cognito-idp admin-create-user --user-pool-id $pool --username alice@example.com `
+  --user-attributes Name=email,Value=alice@example.com Name=email_verified,Value=true
+aws cognito-idp admin-add-user-to-group --user-pool-id $pool --username alice@example.com --group-name developer
+aws cognito-idp admin-add-user-to-group --user-pool-id $pool --username alice@example.com --group-name tenant-dev
+# For a demo, skip the emailed temporary password:
+aws cognito-idp admin-set-user-password --user-pool-id $pool --username alice@example.com `
+  --password "<a password of 12+ characters>" --permanent
+```
+
+The user pool costs nothing at this scale (the free tier covers tens of thousands of monthly active users). `allow_cli_password_auth` (on in dev) lets scripts fetch a token with `aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH`; turn it off where only the UI signs in.
+
 ## Remote state (S3 with native locking)
 
 The dev state starts local. To move it to S3, once per account:

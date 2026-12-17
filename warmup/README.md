@@ -37,6 +37,36 @@ DB_PASSWORD=mini_paas_dev
 
 Override them with environment variables when running outside local development.
 
+## Authentication and tenants
+
+`auth.mode` (`AUTH_MODE`) decides how requests are authenticated ([ADR 0018](../docs/adr/0018-cognito-auth-and-tenant-isolation.md)):
+
+- **`dev`** (default for local runs): no token. A request **from this machine** acts as an admin of the `dev` tenant. Requests from anywhere else, or through a proxy, get `401`. The examples in this file use this mode.
+- **`cognito`**: every request needs a Cognito **access token** (`Authorization: Bearer ...`) from the user pool created by `infra/modules/cognito`. Set `AUTH_COGNITO_ISSUER` and `AUTH_COGNITO_CLIENT_ID` from the Terraform outputs `cognito_issuer` and `cognito_ui_client_id`.
+
+A user's Cognito groups decide what they may do:
+
+| Group | Grants |
+|---|---|
+| `viewer` | read services, revisions, deployments, env vars and secret names |
+| `developer` | also register, deploy, roll back, and change env vars and secrets |
+| `admin` | also delete services |
+| `tenant-<name>` | membership of the team `<name>`; exactly one per user |
+
+Each team only ever sees its own services: another team's service is reported as `404 SERVICE_NOT_FOUND`. `GET /me` shows the caller's tenant and role as the platform sees them. Health, the OpenAPI document and Swagger UI need no token. In Swagger UI, use **Authorize** to paste an access token.
+
+Get a token from a terminal (the dev environment enables `USER_PASSWORD_AUTH` for this; see `infra/README.md` for creating users):
+
+```powershell
+$tf = terraform -chdir=..\infra\environments\dev output -json | ConvertFrom-Json
+$auth = aws cognito-idp initiate-auth `
+  --client-id $tf.cognito_ui_client_id.value `
+  --auth-flow USER_PASSWORD_AUTH `
+  --auth-parameters "USERNAME=<email>,PASSWORD=<password>" | ConvertFrom-Json
+$headers = @{ Authorization = "Bearer $($auth.AuthenticationResult.AccessToken)" }
+Invoke-RestMethod http://localhost:8080/me -Headers $headers
+```
+
 ## Running against AWS ECS
 
 By default the control plane uses an in-memory fake provider and never calls AWS. To deploy to ECS Fargate, apply the Terraform foundation (`infra/README.md`) and export its outputs:

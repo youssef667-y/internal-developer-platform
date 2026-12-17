@@ -54,6 +54,22 @@ class ControlPlaneApplicationTests {
 	}
 
 	@Test
+	void devModeActsAsTheDevelopmentTenantAdminForLocalRequestsOnly() throws Exception {
+		JsonNode me = objectMapper.readTree(
+				restTemplate.getForObject("http://localhost:" + port + "/me", String.class));
+		assertThat(me.get("tenantName").asText()).isEqualTo("dev");
+		assertThat(me.get("role").asText()).isEqualTo("ADMIN");
+		assertThat(me.get("authMode").asText()).isEqualTo("dev");
+
+		HttpHeaders proxied = new HttpHeaders();
+		proxied.set("X-Forwarded-For", "203.0.113.7");
+		ResponseEntity<String> response = restTemplate.exchange("http://localhost:" + port + "/services",
+				HttpMethod.GET, new HttpEntity<>(proxied), String.class);
+		assertThat(response.getStatusCode().value()).isEqualTo(401);
+		assertThat(response.getBody()).contains("dev mode");
+	}
+
+	@Test
 	void flywayCreatesControlPlaneTables() {
 		Integer services = jdbcTemplate.queryForObject(
 				"select count(*) from information_schema.tables where table_schema = 'public' and table_name = 'services'",
@@ -173,10 +189,13 @@ class ControlPlaneApplicationTests {
 	@Test
 	void serviceOfAnotherTenantIsNotVisible() {
 		UUID otherTenantServiceId = UUID.randomUUID();
+		UUID otherTenantId = UUID.randomUUID();
+		jdbcTemplate.update("insert into tenants (id, name, created_at) values (?, ?, now())",
+				otherTenantId, "other-" + System.nanoTime());
 		jdbcTemplate.update("""
 				insert into services (id, tenant_id, name, status, created_at, updated_at)
 				values (?, ?, ?, 'DELETED', now(), now())
-				""", otherTenantServiceId, UUID.randomUUID(), "other-tenant-" + System.currentTimeMillis());
+				""", otherTenantServiceId, otherTenantId, "other-tenant-" + System.currentTimeMillis());
 
 		ResponseEntity<String> response = restTemplate.getForEntity(
 				"http://localhost:" + port + "/services/" + otherTenantServiceId, String.class);

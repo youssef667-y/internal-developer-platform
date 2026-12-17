@@ -50,3 +50,21 @@ output "github_ci_role_arn" {
   description = "Role for GitHub Actions (AWS_CI_ROLE_ARN), when github_repository is set."
   value       = one(module.github_oidc[*].role_arn)
 }
+
+output "cognito_user_pool_id" {
+  value = module.cognito.user_pool_id
+}
+
+output "cognito_ui_client_id" {
+  description = "AUTH_COGNITO_CLIENT_ID of the control plane, and the UI's client id."
+  value       = module.cognito.ui_client_id
+}
+
+output "cognito_issuer" {
+  description = "AUTH_COGNITO_ISSUER of the control plane."
+  value       = module.cognito.issuer
+}
+
+output "cognito_hosted_ui_url" {
+  value = module.cognito.hosted_ui_url
+}
