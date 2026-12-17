@@ -18,8 +18,9 @@ module "network" {
 module "ecs_cluster" {
   source = "../../modules/ecs-cluster"
 
-  name = "${var.project_name}-${var.environment}"
-  tags = local.common_tags
+  name               = "${var.project_name}-${var.environment}"
+  log_retention_days = 7
+  tags               = local.common_tags
 }
 
 module "alb" {
@@ -42,8 +43,9 @@ module "ecr" {
 module "iam" {
   source = "../../modules/iam"
 
-  name = "${var.project_name}-${var.environment}"
-  tags = local.common_tags
+  name                                 = "${var.project_name}-${var.environment}"
+  control_plane_trusted_principal_arns = var.control_plane_trusted_principal_arns
+  tags                                 = local.common_tags
 }
 
 module "budget" {

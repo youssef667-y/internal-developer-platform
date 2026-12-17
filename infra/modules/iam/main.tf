@@ -33,6 +33,24 @@ data "aws_iam_policy_document" "control_plane_assume_role" {
 
     actions = ["sts:AssumeRole"]
   }
+
+  # Phase 1 runs the control plane on a laptop. Trusting named principals lets it assume this
+  # role and run with exactly the permissions below instead of the developer's own.
+  dynamic "statement" {
+    for_each = length(var.control_plane_trusted_principal_arns) > 0 ? [1] : []
+
+    content {
+      sid    = "LaptopControlPlane"
+      effect = "Allow"
+
+      principals {
+        type        = "AWS"
+        identifiers = var.control_plane_trusted_principal_arns
+      }
+
+      actions = ["sts:AssumeRole"]
+    }
+  }
 }
 
 resource "aws_iam_role" "control_plane" {
@@ -51,6 +69,7 @@ data "aws_iam_policy_document" "control_plane" {
       "ecs:DescribeTaskDefinition",
       "ecs:DescribeTasks",
       "ecs:ListTasks",
+      "ecs:ListTagsForResource",
       "ecs:RegisterTaskDefinition",
       "ecs:CreateService",
       "ecs:UpdateService",

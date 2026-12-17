@@ -41,3 +41,7 @@ output "control_plane_role_arn" {
 output "budget_name" {
   value = module.budget.budget_name
 }
+
+output "services_log_group_name" {
+  value = module.ecs_cluster.services_log_group_name
+}

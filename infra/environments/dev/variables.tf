@@ -34,3 +34,9 @@ variable "budget_notification_email" {
   description = "Email address for AWS Budget notifications."
   sensitive   = true
 }
+
+variable "control_plane_trusted_principal_arns" {
+  type        = list(string)
+  description = "IAM principals allowed to assume the control-plane role from a laptop."
+  default     = []
+}
