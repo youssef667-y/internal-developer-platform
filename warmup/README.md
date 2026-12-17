@@ -82,7 +82,7 @@ Read one service:
 Invoke-RestMethod "http://localhost:8080/services/$($service.id)"
 ```
 
-Request a new deployment. This only records desired state and creates a `PENDING` deployment; it does not call AWS yet:
+Request a new deployment. This only records desired state and creates a `PENDING` deployment; the reconciler acts on it. Deploying to a service that is being deleted returns `409 SERVICE_DELETING`:
 
 ```powershell
 $deploymentBody = @{
@@ -108,7 +108,7 @@ Read deployment history:
 Invoke-RestMethod "http://localhost:8080/services/$($service.id)/deployments"
 ```
 
-Mark a service for deletion. The row remains in PostgreSQL for the future reconciler:
+Mark a service for deletion. The reconciler tears it down and marks it `DELETED`; the row remains in PostgreSQL:
 
 ```powershell
 Invoke-RestMethod `
@@ -120,7 +120,17 @@ Invoke-RestMethod `
 
 - `api`: REST controllers, DTOs, validation, and application services
 - `domain`: JPA entities and repository ports
-- `reconciler`: desired-state reconciliation, added in a later Phase 1 day
-- `provider`: compute provider abstractions and AWS implementations, added in later Phase 1 days
+- `reconciler`: desired-state reconciliation
+- `provider`: the `ComputeProvider` abstraction and the in-memory `FakeComputeProvider`; the AWS implementation comes in later Phase 1 days
 
 The API does not call AWS directly. It records desired state in PostgreSQL for the reconciler.
+
+## Reconciler
+
+Each service is reconciled in three steps, so no database transaction is open while the provider works:
+
+1. **Claim:** a short transaction takes a 30-second lease (`locked_until` plus a random `lease_token`) and commits it.
+2. **Work:** idempotent provider calls, outside any transaction.
+3. **Record:** a short transaction releases the lease only if the token still matches, then writes the outcome. After a failure the service backs off exponentially (5s doubling to 5 minutes).
+
+A full resync runs on `RECONCILER_SCHEDULE_CRON` (every minute by default) and also corrects drift. See `docs/adr/0014-reconciler-leases-backoff-and-fencing.md`.
