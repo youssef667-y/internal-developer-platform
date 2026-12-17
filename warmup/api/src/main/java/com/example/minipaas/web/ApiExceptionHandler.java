@@ -2,15 +2,19 @@ package com.example.minipaas.web;
 
 import com.example.minipaas.service.DuplicateServiceException;
 import com.example.minipaas.service.RevisionNotFoundException;
+import com.example.minipaas.service.RollbackNotPossibleException;
 import com.example.minipaas.service.ServiceDeletingException;
 import com.example.minipaas.service.ServiceNotFoundException;
 import java.util.stream.Collectors;
 import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.data.mapping.PropertyReferenceException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
@@ -43,6 +47,33 @@ public class ApiExceptionHandler {
 	ResponseEntity<ApiError> serviceDeleting(ServiceDeletingException exception) {
 		return ResponseEntity.status(HttpStatus.CONFLICT)
 				.body(ApiError.of("SERVICE_DELETING", exception.getMessage()));
+	}
+
+	@ExceptionHandler(RollbackNotPossibleException.class)
+	ResponseEntity<ApiError> rollbackNotPossible(RollbackNotPossibleException exception) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(ApiError.of("ROLLBACK_NOT_POSSIBLE", exception.getMessage()));
+	}
+
+	/** A sort parameter naming a property that does not exist. */
+	@ExceptionHandler(PropertyReferenceException.class)
+	ResponseEntity<ApiError> unknownProperty(PropertyReferenceException exception) {
+		return ResponseEntity.badRequest()
+				.body(ApiError.of("INVALID_REQUEST", "Unknown property: " + exception.getPropertyName()));
+	}
+
+	/** A path variable or parameter of the wrong type, such as an id that is not a UUID. */
+	@ExceptionHandler(MethodArgumentTypeMismatchException.class)
+	ResponseEntity<ApiError> typeMismatch(MethodArgumentTypeMismatchException exception) {
+		return ResponseEntity.badRequest()
+				.body(ApiError.of("INVALID_REQUEST", "Invalid value for " + exception.getName()));
+	}
+
+	/** A body that is not valid JSON, or holds a value of the wrong type. */
+	@ExceptionHandler(HttpMessageNotReadableException.class)
+	ResponseEntity<ApiError> unreadable(HttpMessageNotReadableException exception) {
+		return ResponseEntity.badRequest()
+				.body(ApiError.of("INVALID_REQUEST", "The request body could not be read"));
 	}
 
 	@ExceptionHandler(OptimisticLockingFailureException.class)

@@ -148,11 +148,38 @@ Invoke-RestMethod `
   -Body $deploymentBody
 ```
 
-Read deployment history:
+Read deployment history, newest first. Each deployment has a `kind` (`CREATE`, `DEPLOY` or `ROLLBACK`) and the `revisionNumber` it rolled out:
 
 ```powershell
 Invoke-RestMethod "http://localhost:8080/services/$($service.id)/deployments"
 ```
+
+### Revisions and rollback
+
+Every deploy that changes the image or configuration creates a new **immutable** revision; the database rejects updates to a revision. List them newest first. `desired` marks the revision the service should run; `live` marks the revision of its last successful deployment:
+
+```powershell
+(Invoke-RestMethod "http://localhost:8080/services/$($service.id)/revisions").content |
+  Select-Object number, image, desired, live
+```
+
+Roll back with one call. Without a body, the target is the revision of the most recent successful deployment other than the desired one: after a failed deploy, the revision that is still serving; after a successful deploy, the one before it. Rolling back twice in a row undoes the first rollback, as on Heroku:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/services/$($service.id)/rollback"
+```
+
+Or name the revision:
+
+```powershell
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://localhost:8080/services/$($service.id)/rollback" `
+  -ContentType "application/json" `
+  -Body (@{ revisionId = "<revision id>" } | ConvertTo-Json)
+```
+
+A rollback is an ordinary deployment of an earlier revision: it creates no revision, keeps the replica count, supersedes a rollout that is still under way, and is carried out by the reconciler like any other deployment ([ADR 0016](../docs/adr/0016-rollback-as-a-deployment.md)). It answers `409 ROLLBACK_NOT_POSSIBLE` when no earlier revision ever deployed successfully, or when the named revision is already the desired one (unless its deployment failed, in which case deploying it again is allowed). A revision of another service is reported as `404 REVISION_NOT_FOUND`.
 
 Mark a service for deletion. The reconciler tears it down and marks it `DELETED`; the row remains in PostgreSQL:
 

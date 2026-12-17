@@ -12,6 +12,8 @@ public record ServiceResponse(
 		String type,
 		String status,
 		UUID desiredRevisionId,
+		Integer desiredRevisionNumber,
+		Integer liveRevisionNumber,
 		int replicas,
 		long generation,
 		long observedGeneration,
@@ -21,7 +23,12 @@ public record ServiceResponse(
 		Instant createdAt,
 		Instant updatedAt) {
 
-	public static ServiceResponse from(Service service, List<ConditionResponse> conditions) {
+	/**
+	 * @param desiredRevisionNumber the number of the revision the service should run
+	 * @param liveRevisionNumber    the number of the revision of its last successful deployment
+	 */
+	public static ServiceResponse from(Service service, Integer desiredRevisionNumber, Integer liveRevisionNumber,
+			List<ConditionResponse> conditions) {
 		return new ServiceResponse(
 				service.getId(),
 				service.getTenantId(),
@@ -29,6 +36,8 @@ public record ServiceResponse(
 				service.getType(),
 				service.getStatus().name(),
 				service.getDesiredRevisionId(),
+				desiredRevisionNumber,
+				liveRevisionNumber,
 				service.getReplicas(),
 				service.getGeneration(),
 				service.getObservedGeneration(),

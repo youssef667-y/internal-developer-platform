@@ -26,6 +26,10 @@ public class Deployment {
 	@Column(nullable = false, length = 30)
 	private DeploymentStatus status;
 
+	@Enumerated(EnumType.STRING)
+	@Column(nullable = false, length = 20)
+	private DeploymentKind kind;
+
 	@Column(name = "started_at")
 	private Instant startedAt;
 
@@ -41,10 +45,11 @@ public class Deployment {
 	protected Deployment() {
 	}
 
-	public Deployment(UUID serviceId, UUID revisionId) {
+	public Deployment(UUID serviceId, UUID revisionId, DeploymentKind kind) {
 		this.id = UUID.randomUUID();
 		this.serviceId = serviceId;
 		this.revisionId = revisionId;
+		this.kind = kind;
 		this.status = DeploymentStatus.PENDING;
 		this.createdAt = Instant.now();
 	}
@@ -109,15 +114,11 @@ public class Deployment {
 		}
 	}
 
-	public void rollback() {
-		this.status = DeploymentStatus.ROLLED_BACK;
-		this.finishedAt = Instant.now();
-	}
-
 	public UUID getId() { return id; }
 	public UUID getServiceId() { return serviceId; }
 	public UUID getRevisionId() { return revisionId; }
 	public DeploymentStatus getStatus() { return status; }
+	public DeploymentKind getKind() { return kind; }
 	public Instant getStartedAt() { return startedAt; }
 	public Instant getFinishedAt() { return finishedAt; }
 	public String getError() { return error; }

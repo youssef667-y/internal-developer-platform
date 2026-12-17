@@ -22,5 +22,12 @@ public interface DeploymentRepository extends JpaRepository<Deployment, UUID> {
 	 */
 	Optional<Deployment> findFirstByServiceIdAndStatusOrderByCreatedAtDesc(UUID serviceId, DeploymentStatus status);
 
+	/**
+	 * The most recent deployment in {@code status} of a revision other than {@code revisionId}:
+	 * for a rollback, the last revision that worked before the current one.
+	 */
+	Optional<Deployment> findFirstByServiceIdAndStatusAndRevisionIdNotOrderByCreatedAtDesc(
+			UUID serviceId, DeploymentStatus status, UUID revisionId);
+
 	List<Deployment> findByServiceIdAndStatusIn(UUID serviceId, Collection<DeploymentStatus> statuses);
 }
