@@ -6,6 +6,7 @@ import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.domain.Deployment;
 import com.example.minipaas.domain.DeploymentRepository;
+import com.example.minipaas.provider.ecs.FargateTaskSize;
 import java.util.UUID;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -33,6 +34,7 @@ public class ServiceApplicationService {
 		if (serviceRepository.existsByTenantIdAndName(DEV_TENANT_ID, request.name())) {
 			throw new DuplicateServiceException(request.name());
 		}
+		FargateTaskSize.validate(request.cpu(), request.memory());
 
 		Service service = new Service(DEV_TENANT_ID, request.name(), request.replicas());
 		serviceRepository.saveAndFlush(service);
@@ -77,6 +79,7 @@ public class ServiceApplicationService {
 			}
 		} else {
 			validateNewRevision(request);
+			FargateTaskSize.validate(request.cpu(), request.memory());
 			int nextNumber = revisionRepository.findHighestNumber(serviceId) + 1;
 			revision = new Revision(
 					service,

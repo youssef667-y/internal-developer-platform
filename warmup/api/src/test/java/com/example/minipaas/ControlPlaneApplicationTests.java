@@ -180,6 +180,20 @@ class ControlPlaneApplicationTests {
 	}
 
 	@Test
+	void unsupportedFargateSizeIsRejected() {
+		ResponseEntity<String> response = restTemplate.postForEntity(
+				"http://localhost:" + port + "/services",
+				json("""
+						{"name":"fargate-size-%d","image":"nginx:1.27","cpu":256,"memory":4096,
+						"port":8080,"healthCheckPath":"/","replicas":1}
+						""".formatted(System.currentTimeMillis())),
+				String.class);
+
+		assertThat(response.getStatusCode().value()).isEqualTo(400);
+		assertThat(response.getBody()).contains("\"code\":\"INVALID_REQUEST\"").contains("Fargate does not support");
+	}
+
+	@Test
 	void revisionUpdatesAreRejectedByDatabase() throws Exception {
 		UUID serviceId = serviceId(createService("immutable-" + System.currentTimeMillis()));
 		UUID revisionId = jdbcTemplate.queryForObject(
