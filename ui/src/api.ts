@@ -1,0 +1,106 @@
+import { accessToken, forgetTokens } from './auth'
+import type { AppConfig } from './config'
+import type {
+  CreateServiceInput,
+  DeployInput,
+  Deployment,
+  Env,
+  Logs,
+  Me,
+  Page,
+  Revision,
+  Secrets,
+  Service,
+} from './types'
+
+/** An error answer of the API: {"code": "...", "message": "..."}. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message)
+  }
+}
+
+export interface Api {
+  me(): Promise<Me>
+  services(): Promise<Page<Service>>
+  service(id: string): Promise<Service>
+  create(input: CreateServiceInput): Promise<Service>
+  deploy(id: string, input: DeployInput): Promise<Deployment | undefined>
+  rollback(id: string, revisionId?: string): Promise<Deployment>
+  remove(id: string): Promise<Service>
+  deployments(id: string): Promise<Page<Deployment>>
+  revisions(id: string): Promise<Page<Revision>>
+  env(id: string): Promise<Env>
+  replaceEnv(id: string, env: Record<string, string>): Promise<Deployment>
+  secrets(id: string): Promise<Secrets>
+  putSecret(id: string, name: string, value: string): Promise<Deployment>
+  deleteSecret(id: string, name: string): Promise<Deployment>
+  logs(id: string, query: { start: string; end: string; filter?: string; nextToken?: string }): Promise<Logs>
+}
+
+export function createApi(config: AppConfig, onSignedOut: () => void): Api {
+  async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    if (config.cognito) {
+      const token = await accessToken(config.cognito)
+      if (token) {
+        headers.Authorization = `Bearer ${token}`
+      }
+    }
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json'
+    }
+    const response = await fetch(`${config.apiBase}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const text = await response.text()
+    if (!response.ok) {
+      let code = `HTTP_${response.status}`
+      let message = response.statusText || 'Request failed'
+      try {
+        const error = JSON.parse(text) as { code?: string; message?: string }
+        code = error.code ?? code
+        message = error.message ?? message
+      } catch {
+        // Not JSON, e.g. a proxy error page.
+      }
+      if (response.status === 401 && config.cognito) {
+        forgetTokens()
+        onSignedOut()
+      }
+      throw new ApiError(response.status, code, message)
+    }
+    return (text ? JSON.parse(text) : undefined) as T
+  }
+
+  const services = (id: string) => `/services/${encodeURIComponent(id)}`
+  return {
+    me: () => request('GET', '/me'),
+    services: () => request('GET', '/services?size=100&sort=name'),
+    service: (id) => request('GET', services(id)),
+    create: (input) => request('POST', '/services', input),
+    deploy: (id, input) => request('POST', `${services(id)}/deploy`, input),
+    rollback: (id, revisionId) => request('POST', `${services(id)}/rollback`, revisionId ? { revisionId } : undefined),
+    remove: (id) => request('DELETE', services(id)),
+    deployments: (id) => request('GET', `${services(id)}/deployments?size=50&sort=createdAt,desc`),
+    revisions: (id) => request('GET', `${services(id)}/revisions?size=50`),
+    env: (id) => request('GET', `${services(id)}/env`),
+    replaceEnv: (id, env) => request('PUT', `${services(id)}/env`, { env }),
+    secrets: (id) => request('GET', `${services(id)}/secrets`),
+    putSecret: (id, name, value) =>
+      request('PUT', `${services(id)}/secrets/${encodeURIComponent(name)}`, { value }),
+    deleteSecret: (id, name) => request('DELETE', `${services(id)}/secrets/${encodeURIComponent(name)}`),
+    logs: (id, query) => {
+      const params = new URLSearchParams({ start: query.start, end: query.end, limit: '500' })
+      if (query.filter) params.set('filter', query.filter)
+      if (query.nextToken) params.set('nextToken', query.nextToken)
+      return request('GET', `${services(id)}/logs?${params.toString()}`)
+    },
+  }
+}
