@@ -1,0 +1,7 @@
+dependencies {
+	implementation project(':domain')
+	implementation project(':provider')
+	implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+	implementation 'org.springframework:spring-context'
+	implementation 'org.springframework:spring-tx'
+}

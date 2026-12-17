@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: mini-paas-postgres
+    environment:
+      POSTGRES_DB: mini_paas
+      POSTGRES_USER: mini_paas
+      POSTGRES_PASSWORD: mini_paas_dev
+    ports:
+      - "5433:5432"
+    volumes:
+      - mini-paas-postgres-data:/var/lib/postgresql/data
+
+volumes:
+  mini-paas-postgres-data:

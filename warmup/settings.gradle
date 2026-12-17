@@ -1,0 +1,6 @@
+rootProject.name = 'control-plane'
+
+include 'api'
+include 'domain'
+include 'reconciler'
+include 'provider'

@@ -1,0 +1,56 @@
+locals {
+  common_tags = {
+    project     = var.project_name
+    environment = var.environment
+    managed-by  = "terraform"
+  }
+}
+
+module "network" {
+  source = "../../modules/network"
+
+  name               = "${var.project_name}-${var.environment}"
+  vpc_cidr           = var.vpc_cidr
+  availability_zones = var.availability_zones
+  tags               = local.common_tags
+}
+
+module "ecs_cluster" {
+  source = "../../modules/ecs-cluster"
+
+  name = "${var.project_name}-${var.environment}"
+  tags = local.common_tags
+}
+
+module "alb" {
+  source = "../../modules/alb"
+
+  name              = "${var.project_name}-${var.environment}"
+  vpc_id            = module.network.vpc_id
+  subnet_ids        = module.network.public_subnet_ids
+  security_group_id = module.network.alb_security_group_id
+  tags              = local.common_tags
+}
+
+module "ecr" {
+  source = "../../modules/ecr"
+
+  name = "${var.project_name}-${var.environment}-tenant-services"
+  tags = local.common_tags
+}
+
+module "iam" {
+  source = "../../modules/iam"
+
+  name = "${var.project_name}-${var.environment}"
+  tags = local.common_tags
+}
+
+module "budget" {
+  source = "../../modules/budget"
+
+  name               = "${var.project_name}-${var.environment}"
+  limit_usd          = var.monthly_budget_usd
+  notification_email = var.budget_notification_email
+  tags               = local.common_tags
+}

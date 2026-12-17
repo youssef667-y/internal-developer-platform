@@ -1,0 +1,43 @@
+output "vpc_id" {
+  value = module.network.vpc_id
+}
+
+output "public_subnet_ids" {
+  value = module.network.public_subnet_ids
+}
+
+output "alb_security_group_id" {
+  value = module.network.alb_security_group_id
+}
+
+output "task_security_group_id" {
+  value = module.network.task_security_group_id
+}
+
+output "ecs_cluster_name" {
+  value = module.ecs_cluster.cluster_name
+}
+
+output "alb_dns_name" {
+  value = module.alb.alb_dns_name
+}
+
+output "alb_listener_arn" {
+  value = module.alb.listener_arn
+}
+
+output "ecr_repository_url" {
+  value = module.ecr.repository_url
+}
+
+output "execution_role_arn" {
+  value = module.iam.execution_role_arn
+}
+
+output "control_plane_role_arn" {
+  value = module.iam.control_plane_role_arn
+}
+
+output "budget_name" {
+  value = module.budget.budget_name
+}
