@@ -210,6 +210,46 @@ class ReconcilerEngineTests {
 	}
 
 	@Test
+	void reconcilerThatLostItsLeaseStopsBeforeChangingTheProvider() throws Exception {
+		UUID serviceId = createService("fenced-early");
+		UUID takeoverToken = UUID.randomUUID();
+		provider.interceptNext(ProviderOperation.ENSURE_TASK_DEFINITION,
+				() -> setLease(serviceId, takeoverToken, Instant.now().plusSeconds(60)));
+
+		assertThat(reconciler.reconcile(serviceId)).isTrue();
+
+		assertThat(provider.hasRouting(serviceId)).as("routing created after the lease was lost").isFalse();
+		assertThat(provider.rollouts(serviceId)).as("service created after the lease was lost").isZero();
+		assertThat(leaseToken(serviceId)).isEqualTo(takeoverToken);
+		assertThat(attempts(serviceId)).as("losing a lease is not a failure").isZero();
+		assertThat(lastError(serviceId)).isNull();
+	}
+
+	/**
+	 * Seen on AWS: a resync stalled on network timeouts past its lease while the service was
+	 * deleted and another control plane instance tore it down. The stale resync must not bring the
+	 * ECS service back.
+	 */
+	@Test
+	void staleReconcilerDoesNotRecreateAServiceTornDownMeanwhile() throws Exception {
+		UUID serviceId = createService("stale-resync");
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("RUNNING");
+		ReconcilerEngine otherInstance = engine(provider);
+
+		provider.interceptNext(ProviderOperation.ENSURE_TASK_DEFINITION, () -> {
+			delete(serviceId);
+			expireLease(serviceId);
+			assertThat(otherInstance.reconcile(serviceId)).isTrue();
+		});
+		assertThat(reconciler.reconcile(serviceId)).isTrue();
+
+		assertThat(status(serviceId)).isEqualTo("DELETED");
+		assertThat(provider.runningRevision(serviceId)).as("ECS service recreated").isNull();
+		assertThat(provider.hasRouting(serviceId)).as("routing recreated").isFalse();
+	}
+
+	@Test
 	void deployRequestedDuringReconcileIsNotOverwritten() throws Exception {
 		UUID serviceId = createService("concurrent-deploy");
 		provider.interceptNext(ProviderOperation.ENSURE_SERVICE, () -> deploy(serviceId, "nginx:1.28"));

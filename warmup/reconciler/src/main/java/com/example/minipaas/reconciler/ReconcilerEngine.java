@@ -54,7 +54,12 @@ public class ReconcilerEngine {
 
 	private static final Logger log = LoggerFactory.getLogger(ReconcilerEngine.class);
 
-	private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
+	/**
+	 * How long a claim or renewal keeps other reconcilers away. The lease is renewed before every
+	 * step that changes the provider, so it only has to outlast one step: a few provider calls,
+	 * each bounded by the provider's own call timeout (15 seconds for AWS).
+	 */
+	static final Duration LEASE_DURATION = Duration.ofSeconds(60);
 	private static final Backoff BACKOFF = new Backoff(Duration.ofSeconds(5), Duration.ofMinutes(5));
 	static final Duration CHECK_AGAIN_AFTER = Duration.ofSeconds(10);
 	private static final int MAX_SERVICES_PER_PASS = 100;
@@ -141,18 +146,26 @@ public class ReconcilerEngine {
 		if (leaseToken == null) {
 			return false;
 		}
+		log.debug("Claimed service {} with lease {}", serviceId, leaseToken);
 
+		Lease lease = new Lease(serviceId, leaseToken);
 		Work work = null;
 		Outcome outcome = null;
 		RuntimeException failure = null;
 		try {
 			work = transactions.execute(status -> prepare(serviceId));
-			outcome = converge(work);
+			outcome = converge(work, lease);
+		} catch (LeaseLostException lost) {
+			// Another reconciler owns the service now; leave everything to it.
+			logLostLease(serviceId);
+			return true;
 		} catch (RuntimeException exception) {
 			failure = exception;
 		}
 
 		recordWithRetry(serviceId, leaseToken, work, outcome, failure);
+		log.debug("Released service {} with lease {} ({})", serviceId, leaseToken,
+				work == null ? "failed before work" : work.mode());
 		return true;
 	}
 
@@ -214,12 +227,21 @@ public class ReconcilerEngine {
 				latest.getId());
 	}
 
-	private Outcome converge(Work work) {
+	/**
+	 * Drives the provider towards the work's target. Before each step that changes something the
+	 * lease is renewed; if it was lost meanwhile, for example because a slow provider call outlived
+	 * it, the pass stops there. A stale reconciler therefore cannot, say, recreate a service that
+	 * its successor has just torn down.
+	 */
+	private Outcome converge(Work work, Lease lease) {
 		if (work.mode() == Mode.TEARDOWN) {
+			renew(lease);
 			return new Outcome(null, null, computeProvider.deleteService(work.spec()));
 		}
 
+		renew(lease);
 		TaskDefinitionRef taskDefinition = computeProvider.ensureTaskDefinition(work.spec(), work.revision());
+		renew(lease);
 		RoutingRef routing = computeProvider.ensureRouting(work.spec());
 		ObservedState observed;
 		switch (work.mode()) {
@@ -227,17 +249,28 @@ public class ReconcilerEngine {
 				observed = computeProvider.observe(work.spec(), taskDefinition);
 				if (!observed.exists()) {
 					// Deleted by hand mid-rollout: put it back.
+					renew(lease);
 					computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
 					observed = computeProvider.observe(work.spec(), taskDefinition);
 				}
 			}
 			case OBSERVE_ONLY -> observed = computeProvider.observe(work.spec(), taskDefinition);
 			default -> {
+				renew(lease);
 				computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
 				observed = computeProvider.observe(work.spec(), taskDefinition);
 			}
 		}
 		return new Outcome(observed, routing, false);
+	}
+
+	private void renew(Lease lease) {
+		Instant expiresAt = clock.instant().plus(LEASE_DURATION);
+		Integer renewed = transactions.execute(
+				status -> serviceRepository.renewLease(lease.serviceId(), lease.token(), expiresAt));
+		if (renewed == null || renewed != 1) {
+			throw new LeaseLostException();
+		}
 	}
 
 	/**
@@ -447,5 +480,16 @@ public class ReconcilerEngine {
 	 * everything is gone.
 	 */
 	record Outcome(ObservedState observed, RoutingRef routing, boolean teardownComplete) {
+	}
+
+	private record Lease(UUID serviceId, UUID token) {
+	}
+
+	/** The lease expired while work was under way and another reconciler has taken it. */
+	private static final class LeaseLostException extends RuntimeException {
+
+		LeaseLostException() {
+			super(null, null, false, false);
+		}
 	}
 }

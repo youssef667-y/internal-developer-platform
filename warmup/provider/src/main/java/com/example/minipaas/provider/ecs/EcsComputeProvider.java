@@ -8,6 +8,7 @@ import com.example.minipaas.provider.ProviderOperation;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +19,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.retry.RetryMode;
 import software.amazon.awssdk.regions.Region;
@@ -555,10 +557,23 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		return exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
 	}
 
-	// Standard retry mode retries throttling and transient errors with jittered backoff.
+	/**
+	 * Standard retry mode retries throttling and transient errors with jittered backoff. The
+	 * timeouts bound every call, retries included, so that one reconciler step cannot outlive the
+	 * reconciler's lease (see ReconcilerEngine.LEASE_DURATION).
+	 */
+	static final Duration CALL_TIMEOUT = Duration.ofSeconds(15);
+	static final Duration CALL_ATTEMPT_TIMEOUT = Duration.ofSeconds(5);
+
+	private static void configureCalls(ClientOverrideConfiguration.Builder configuration) {
+		configuration.retryStrategy(RetryMode.STANDARD)
+				.apiCallTimeout(CALL_TIMEOUT)
+				.apiCallAttemptTimeout(CALL_ATTEMPT_TIMEOUT);
+	}
+
 	private static EcsClient buildEcsClient(EcsSettings settings) {
 		EcsClientBuilder builder = EcsClient.builder()
-				.overrideConfiguration(configuration -> configuration.retryStrategy(RetryMode.STANDARD));
+				.overrideConfiguration(EcsComputeProvider::configureCalls);
 		if (settings.hasRegion()) {
 			builder.region(Region.of(settings.region()));
 		}
@@ -567,7 +582,7 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 
 	private static ElasticLoadBalancingV2Client buildElbClient(EcsSettings settings) {
 		var builder = ElasticLoadBalancingV2Client.builder()
-				.overrideConfiguration(configuration -> configuration.retryStrategy(RetryMode.STANDARD));
+				.overrideConfiguration(EcsComputeProvider::configureCalls);
 		if (settings.hasRegion()) {
 			builder.region(Region.of(settings.region()));
 		}

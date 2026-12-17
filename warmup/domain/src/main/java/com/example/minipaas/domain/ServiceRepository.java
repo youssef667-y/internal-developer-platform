@@ -108,6 +108,21 @@ public interface ServiceRepository extends JpaRepository<Service, UUID> {
 			@Param("leaseToken") UUID leaseToken,
 			@Param("checkAt") Instant checkAt);
 
+	/**
+	 * Extends a lease that is still held. Returns 0 if the token no longer matches, meaning the
+	 * lease expired and another reconciler took the service over.
+	 */
+	@Modifying
+	@Query(value = """
+			update services
+			set locked_until = :leaseExpiresAt
+			where id = :id and lease_token = :leaseToken
+			""", nativeQuery = true)
+	int renewLease(
+			@Param("id") UUID id,
+			@Param("leaseToken") UUID leaseToken,
+			@Param("leaseExpiresAt") Instant leaseExpiresAt);
+
 	@Query(value = "select reconcile_attempts from services where id = :id", nativeQuery = true)
 	int findReconcileAttempts(@Param("id") UUID id);
 }
