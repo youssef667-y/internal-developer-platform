@@ -75,10 +75,13 @@ class SecurityConfiguration {
 						.accessDeniedHandler(forbidden))
 				.authorizeHttpRequests(rules -> rules
 						.requestMatchers("/actuator/health", "/actuator/health/**", "/actuator/info").permitAll()
+						// Scraped by Prometheus. On AWS it is served only on the management port, inside the VPC.
+						.requestMatchers(HttpMethod.GET, "/actuator/prometheus").permitAll()
 						.requestMatchers("/v3/api-docs", "/v3/api-docs/**", "/swagger-ui.html", "/swagger-ui/**")
 						.permitAll()
 						.requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
 						.requestMatchers(HttpMethod.GET, "/me").authenticated()
+						.requestMatchers(HttpMethod.POST, "/me/dashboards-access").hasRole(Role.VIEWER.name())
 						// Deleting a service tears down what it runs: admins only.
 						.requestMatchers(HttpMethod.DELETE, "/services/*").hasRole(Role.ADMIN.name())
 						.requestMatchers(HttpMethod.POST, "/services", "/services/*/deploy", "/services/*/rollback")

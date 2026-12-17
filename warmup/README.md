@@ -67,6 +67,12 @@ $headers = @{ Authorization = "Bearer $($auth.AuthenticationResult.AccessToken)"
 Invoke-RestMethod http://localhost:8080/me -Headers $headers
 ```
 
+## Metrics and dashboards
+
+Prometheus metrics are at `/actuator/prometheus`. They cover the reconciler (pass and reconcile timers, queue depth, stalled deployments, services backing off), deployment outcomes and durations, AWS errors split by throttling, plus HTTP, JVM and database pool metrics. The endpoint needs no token. On AWS it is served only on the management port (`MANAGEMENT_SERVER_PORT`), which the load balancer never forwards to.
+
+With `GRAFANA_URL` set, every deployment of a new generation creates or updates the service's Grafana dashboard in its tenant's folder, and deleting the service removes it. `monitoring/` has the local Prometheus, Alertmanager and Grafana stack, the alert rules and their tests: see `monitoring/README.md`.
+
 ## Running against AWS ECS
 
 By default the control plane uses an in-memory fake provider and never calls AWS. To deploy to ECS Fargate, apply the Terraform foundation (`infra/README.md`) and export its outputs:

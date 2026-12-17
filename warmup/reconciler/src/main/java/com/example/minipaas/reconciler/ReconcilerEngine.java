@@ -11,15 +11,20 @@ import com.example.minipaas.domain.ServiceStatus;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.ObservedState;
 import com.example.minipaas.provider.ObservedState.Rollout;
+import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
 import com.example.minipaas.provider.secrets.SecretStore;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -89,8 +94,10 @@ public class ReconcilerEngine {
 	private final DeploymentRepository deploymentRepository;
 	private final ComputeProvider computeProvider;
 	private final SecretStore secretStore;
+	private final ServiceDashboards dashboards;
 	private final TransactionTemplate transactions;
 	private final Clock clock;
+	private final MeterRegistry meters;
 
 	@Autowired
 	public ReconcilerEngine(
@@ -99,9 +106,11 @@ public class ReconcilerEngine {
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
 			SecretStore secretStore,
-			PlatformTransactionManager transactionManager) {
-		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider, secretStore,
-				transactionManager, Clock.systemUTC());
+			ServiceDashboards dashboards,
+			PlatformTransactionManager transactionManager,
+			MeterRegistry meters) {
+		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider, secretStore, dashboards,
+				transactionManager, Clock.systemUTC(), meters);
 	}
 
 	ReconcilerEngine(
@@ -110,15 +119,19 @@ public class ReconcilerEngine {
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
 			SecretStore secretStore,
+			ServiceDashboards dashboards,
 			PlatformTransactionManager transactionManager,
-			Clock clock) {
+			Clock clock,
+			MeterRegistry meters) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
 		this.computeProvider = computeProvider;
 		this.secretStore = secretStore;
+		this.dashboards = dashboards;
 		this.transactions = new TransactionTemplate(transactionManager);
 		this.clock = clock;
+		this.meters = meters;
 	}
 
 	/**
@@ -128,8 +141,8 @@ public class ReconcilerEngine {
 	 * @return the number of services reconciled
 	 */
 	public int reconcilePending() {
-		return reconcileEach(serviceRepository.findIdsNeedingReconcile(
-				clock.instant(), Limit.of(MAX_SERVICES_PER_PASS)));
+		return timePass("pending", () -> reconcileEach(serviceRepository.findIdsNeedingReconcile(
+				clock.instant(), Limit.of(MAX_SERVICES_PER_PASS))));
 	}
 
 	/**
@@ -138,7 +151,22 @@ public class ReconcilerEngine {
 	 * @return the number of services reconciled
 	 */
 	public int resyncAll() {
-		return reconcileEach(serviceRepository.findIdsDueForResync(clock.instant(), Limit.of(MAX_SERVICES_PER_PASS)));
+		return timePass("resync", () -> reconcileEach(
+				serviceRepository.findIdsDueForResync(clock.instant(), Limit.of(MAX_SERVICES_PER_PASS))));
+	}
+
+	/**
+	 * Times a pass of a loop and counts the services it reconciled. A loop that stops passing shows
+	 * as a flat {@code reconciler_pass_seconds_count}, which the "reconciler stalled" alert watches.
+	 */
+	private int timePass(String loop, Supplier<Integer> pass) {
+		Integer reconciled = Timer.builder("reconciler.pass")
+				.description("One pass of a reconciler loop")
+				.tag("loop", loop)
+				.register(meters)
+				.record(pass);
+		meters.counter("reconciler.services.reconciled", "loop", loop).increment(reconciled);
+		return reconciled;
 	}
 
 	/**
@@ -157,17 +185,20 @@ public class ReconcilerEngine {
 		Work work = null;
 		Outcome outcome = null;
 		RuntimeException failure = null;
+		long started = System.nanoTime();
 		try {
 			work = transactions.execute(status -> prepare(serviceId));
 			outcome = converge(work, lease);
 		} catch (LeaseLostException lost) {
 			// Another reconciler owns the service now; leave everything to it.
 			logLostLease(serviceId);
+			timeReconcile(work, "lease_lost", started);
 			return true;
 		} catch (RuntimeException exception) {
 			failure = exception;
 		}
 
+		timeReconcile(work, failure == null ? "success" : "failure", started);
 		recordWithRetry(serviceId, leaseToken, work, outcome, failure);
 		log.debug("Released service {} with lease {} ({})", serviceId, leaseToken,
 				work == null ? "failed before work" : work.mode());
@@ -246,6 +277,7 @@ public class ReconcilerEngine {
 				// Secrets last: no task is left that could still need them.
 				renew(lease);
 				secretStore.deleteAll(work.spec().tenantId(), work.spec().serviceId());
+				dashboards.delete(work.spec());
 			}
 			return new Outcome(null, null, computeGone);
 		}
@@ -270,6 +302,10 @@ public class ReconcilerEngine {
 				renew(lease);
 				computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
 				observed = computeProvider.observe(work.spec(), taskDefinition);
+				if (work.mode() == Mode.DEPLOY) {
+					// Once per new generation, not on every pass: Grafana is not asked every minute.
+					dashboards.ensure(work.spec());
+				}
 			}
 		}
 		return new Outcome(observed, routing, false);
@@ -405,9 +441,43 @@ public class ReconcilerEngine {
 		}
 	}
 
+	private void timeReconcile(Work work, String result, long startedNanos) {
+		Timer.builder("reconciler.reconcile")
+				.description("Reconciling one service: read, converge with the provider")
+				.tag("mode", work == null ? "unknown" : work.mode().name().toLowerCase(Locale.ROOT))
+				.tag("result", result)
+				.register(meters)
+				.record(Duration.ofNanos(System.nanoTime() - startedNanos));
+	}
+
+	/**
+	 * Counts a finished deployment and how long it took from the request to the outcome.
+	 */
+	private void countDeployment(Deployment deployment, String result) {
+		String kind = deployment.getKind().name().toLowerCase(Locale.ROOT);
+		meters.counter("deployments.finished", "kind", kind, "result", result).increment();
+		if (deployment.getCreatedAt() != null) {
+			Timer.builder("deployments.duration")
+					.description("From the deploy request to the deployment's outcome")
+					.tag("kind", kind)
+					.tag("result", result)
+					.register(meters)
+					.record(Duration.between(deployment.getCreatedAt(), clock.instant()));
+		}
+	}
+
+	/**
+	 * Whether a provider error is AWS throttling, which the AWS error alert treats apart.
+	 */
+	public static boolean isThrottling(String message) {
+		return message != null && (message.contains("Throttl") || message.contains("TooManyRequests")
+				|| message.contains("RequestLimitExceeded") || message.contains("Rate exceeded"));
+	}
+
 	private void succeed(Service service, Deployment deployment, Work work, Outcome outcome) {
 		if (deployment != null) {
 			deployment.succeed();
+			countDeployment(deployment, "succeeded");
 			log.info("Deployment {} of service {} succeeded (revision {})",
 					deployment.getId(), service.getId(), work.revision().getNumber());
 		}
@@ -418,6 +488,7 @@ public class ReconcilerEngine {
 	private void fail(Service service, Deployment deployment, Work work, String error) {
 		if (deployment != null) {
 			deployment.fail(error);
+			countDeployment(deployment, "failed");
 			log.warn("Deployment {} of service {} failed (revision {}): {}",
 					deployment.getId(), service.getId(), work.revision().getNumber(), error);
 		}
@@ -429,6 +500,13 @@ public class ReconcilerEngine {
 				.orElseThrow(() -> new IllegalStateException("Reconciled service no longer exists"));
 		String error = errorMessage(failure);
 		log.warn("Reconciling service {} failed: {}", serviceId, error);
+		if (failure instanceof ProviderFailure providerFailure) {
+			meters.counter("provider.failures",
+					"operation", providerFailure.operation() == null ? "unknown" : providerFailure.operation().name(),
+					"throttled", String.valueOf(isThrottling(failure.getMessage()))).increment();
+		} else {
+			meters.counter("reconciler.errors", "exception", failure.getClass().getSimpleName()).increment();
+		}
 		service.markDegraded(error);
 		if (work != null && work.deploymentId() != null) {
 			// Provider errors are retried, so the deployment stays under way and keeps the error.

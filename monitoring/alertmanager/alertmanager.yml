@@ -1,0 +1,20 @@
+# Alertmanager for local development: alerts are visible at http://localhost:9093 and go nowhere
+# else. On AWS, infra/modules/monitoring renders a copy that sends them to an SNS topic.
+route:
+  receiver: platform-operators
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: platform-operators
+      repeat_interval: 1h
+
+# A stopped control plane also stops the reconciler; report the cause only.
+inhibit_rules:
+  - source_matchers: ['alertname="ControlPlaneDown"']
+    target_matchers: ['alertname=~"ReconcilerStalled|DeploymentsStalled"']
+
+receivers:
+  - name: platform-operators

@@ -30,6 +30,51 @@ public interface ServiceRepository extends JpaRepository<Service, UUID> {
 	List<UUID> findIdsNeedingReconcile(@Param("now") Instant now, Limit limit);
 
 	/**
+	 * Services whose desired state is not reached yet, leased or not: the reconciler's queue depth.
+	 */
+	@Query("""
+			select count(s) from Service s
+			where (s.observedGeneration < s.generation
+			       or s.status = com.example.minipaas.domain.ServiceStatus.DEPLOYING)
+			  and s.status <> com.example.minipaas.domain.ServiceStatus.DELETED
+			""")
+	long countWaitingForReconcile();
+
+	/**
+	 * Services held back after failed reconciles.
+	 */
+	@Query(value = """
+			select count(*) from services
+			where status <> 'DELETED' and reconcile_attempts > 0 and locked_until > :now
+			""", nativeQuery = true)
+	long countBackingOff(@Param("now") Instant now);
+
+	/**
+	 * One row per live service for the per-service gauges: id, tenant id, name, desired replicas,
+	 * running replicas, desired revision number and live revision number (the revision of the
+	 * newest successful deployment). Capped, to bound the metrics' cardinality.
+	 */
+	@Query(value = """
+			select s.id, s.tenant_id, s.name, s.replicas, coalesce(s.running_replicas, 0),
+			       desired.number,
+			       (select r.number from deployments d join revisions r on r.id = d.revision_id
+			        where d.service_id = s.id and d.status = 'SUCCEEDED'
+			        order by d.finished_at desc nulls last limit 1)
+			from services s
+			left join revisions desired on desired.id = s.desired_revision_id
+			where s.status <> 'DELETED'
+			order by s.created_at
+			limit 2000
+			""", nativeQuery = true)
+	List<Object[]> findServiceGaugeRows();
+
+	/**
+	 * Number of services per status, as rows of (status, count).
+	 */
+	@Query("select s.status, count(s) from Service s group by s.status")
+	List<Object[]> countByStatus();
+
+	/**
 	 * Every live service that is neither leased nor backing off, for the periodic full resync
 	 * that corrects drift.
 	 */

@@ -1,0 +1,80 @@
+# Alerts about the platform itself, for the platform operator. Metric names come from the control
+# plane's Micrometer meters (warmup/reconciler: ReconcilerEngine and ReconcilerGauges).
+groups:
+  - name: control-plane
+    rules:
+      - alert: ControlPlaneDown
+        expr: up{job="control-plane"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Control plane {{ $labels.instance }} cannot be scraped"
+          description: "Prometheus has not reached the control plane for 2 minutes. Deploys and reconciling are stopped on this instance."
+
+      - alert: ControlPlaneErrorRateHigh
+        expr: |
+          sum(rate(http_server_requests_seconds_count{job="control-plane", status=~"5.."}[5m]))
+            / sum(rate(http_server_requests_seconds_count{job="control-plane"}[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of API requests fail with 5xx"
+          description: "{{ $value | humanizePercentage }} of control plane requests answered 5xx over the last 10 minutes."
+
+  - name: reconciler
+    rules:
+      - alert: ReconcilerStalled
+        # The pending loop runs every few seconds on every instance; no pass at all for 5 minutes
+        # means it is stuck (a hung provider call, an exhausted database pool) or not running.
+        expr: sum(increase(reconciler_pass_seconds_count{loop="pending"}[5m])) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The reconciler has not completed a pass in 10 minutes"
+          description: "Deployments and drift correction are not happening. Check the control plane logs for a stuck call."
+
+      - alert: DeploymentsStalled
+        expr: max(reconciler_deployments_stalled) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} deployment(s) under way for more than 15 minutes"
+          description: "A rollout is neither finishing nor failing. Look at the service's conditions and ECS events."
+
+      - alert: DeploymentFailureRateHigh
+        expr: |
+          (
+            sum(increase(deployments_finished_total{result="failed"}[30m]))
+              / sum(increase(deployments_finished_total[30m]))
+          ) > 0.5
+          and sum(increase(deployments_finished_total[30m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than half of the last 30 minutes' deployments failed"
+          description: "{{ $value | humanizePercentage }} of deployments failed. A bad base image, a registry outage or a quota limit can cause this across tenants."
+
+  - name: aws
+    rules:
+      - alert: AwsErrorRateHigh
+        expr: sum(increase(provider_failures_total[10m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AWS calls are failing ({{ $value | humanize }} failures in 10 minutes)"
+          description: "The reconciler retries with backoff, but services are not converging. Check IAM changes and AWS service health."
+
+      - alert: AwsThrottling
+        expr: sum(increase(provider_failures_total{throttled="true"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AWS is throttling the control plane"
+          description: "API rate limits are being hit. Consider a longer resync interval or fewer services per pass."

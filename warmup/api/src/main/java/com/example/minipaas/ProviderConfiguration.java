@@ -2,8 +2,11 @@ package com.example.minipaas;
 
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.FakeComputeProvider;
-import com.example.minipaas.provider.ecs.EcsComputeProvider;
+import com.example.minipaas.provider.dashboards.DashboardProvider;
+import com.example.minipaas.provider.dashboards.FakeDashboardProvider;
+import com.example.minipaas.provider.dashboards.GrafanaDashboardProvider;
 import com.example.minipaas.provider.ecs.CloudWatchLogSource;
+import com.example.minipaas.provider.ecs.EcsComputeProvider;
 import com.example.minipaas.provider.ecs.EcsSettings;
 import com.example.minipaas.provider.logs.FakeLogSource;
 import com.example.minipaas.provider.logs.LogSource;
@@ -12,13 +15,17 @@ import com.example.minipaas.provider.secrets.SecretStore;
 import com.example.minipaas.provider.secrets.SecretsManagerSecretStore;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.Resource;
 import org.springframework.validation.annotation.Validated;
 
 /**
@@ -46,6 +53,32 @@ public class ProviderConfiguration {
 	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
 	LogSource fakeLogSource() {
 		return new FakeLogSource();
+	}
+
+	/**
+	 * Per-service Grafana dashboards: through Grafana's HTTP API when {@code grafana.url} is set,
+	 * in memory with the fake provider, otherwise none.
+	 */
+	@Bean
+	DashboardProvider dashboardProvider(
+			@Value("${grafana.url:}") String url,
+			@Value("${grafana.token:}") String token,
+			@Value("${grafana.username:}") String username,
+			@Value("${grafana.password:}") String password,
+			@Value("${provider.type:fake}") String providerType,
+			@Value("classpath:grafana/service-dashboard.json") Resource template) throws IOException {
+		if (url.isBlank()) {
+			return "fake".equals(providerType) ? new FakeDashboardProvider() : DashboardProvider.NONE;
+		}
+		String dashboard = template.getContentAsString(StandardCharsets.UTF_8);
+		if (!token.isBlank()) {
+			return GrafanaDashboardProvider.withToken(url, token, dashboard);
+		}
+		if (!username.isBlank() && !password.isBlank()) {
+			return GrafanaDashboardProvider.withBasicAuth(url, username, password, dashboard);
+		}
+		throw new IllegalStateException(
+				"grafana.url is set: also set GRAFANA_TOKEN, or GRAFANA_USERNAME and GRAFANA_PASSWORD");
 	}
 
 	@Configuration(proxyBeanMethods = false)

@@ -1,0 +1,12 @@
+# Platform dashboards, versioned in Git and loaded at startup. Per-service dashboards are not here:
+# the control plane creates them through Grafana's HTTP API, in each tenant's folder.
+apiVersion: 1
+providers:
+  - name: platform
+    folder: Platform
+    folderUid: platform
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards/platform

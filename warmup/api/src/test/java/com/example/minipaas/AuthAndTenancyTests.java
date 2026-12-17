@@ -2,6 +2,8 @@ package com.example.minipaas;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.example.minipaas.provider.dashboards.DashboardProvider;
+import com.example.minipaas.provider.dashboards.FakeDashboardProvider;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
@@ -40,6 +42,9 @@ class AuthAndTenancyTests {
 
 	@Autowired
 	private ObjectMapper objectMapper;
+
+	@Autowired
+	private DashboardProvider dashboardProvider;
 
 	private final TestRestTemplate restTemplate = new TestRestTemplate();
 
@@ -190,6 +195,29 @@ class AuthAndTenancyTests {
 		assertThat(call(HttpMethod.POST, "/services", beta, serviceBody(name)).getStatusCode().value())
 				.isEqualTo(201);
 		assertThat(json(call(HttpMethod.GET, "/services", alpha, null)).get("content").toString()).contains(id);
+	}
+
+	// --- Grafana access ----------------------------------------------------------------------
+
+	@Test
+	void membersGetGrafanaAccessToTheirOwnTeamOnly() throws Exception {
+		FakeDashboardProvider fake = (FakeDashboardProvider) dashboardProvider;
+		String tenant = "graf" + System.nanoTime();
+		String login = "grafana-user-" + System.nanoTime();
+		String token = TestTokens.accessToken(login, "tenant-" + tenant, "viewer");
+
+		ResponseEntity<String> beforeSignIn = call(HttpMethod.POST, "/me/dashboards-access", token, null);
+		assertThat(beforeSignIn.getStatusCode().value()).isEqualTo(409);
+		assertThat(beforeSignIn.getBody()).contains("GRAFANA_USER_NOT_FOUND");
+
+		fake.addGrafanaUser(login);
+		ResponseEntity<String> granted = call(HttpMethod.POST, "/me/dashboards-access", token, null);
+		assertThat(granted.getStatusCode().value()).isEqualTo(200);
+		assertThat(fake.team(login)).contains("tenant-" + tenant);
+
+		String outsider = TestTokens.accessToken("nobody", "tenant-" + tenant);
+		assertThat(call(HttpMethod.POST, "/me/dashboards-access", outsider, null).getStatusCode().value())
+				.as("no role, no access").isEqualTo(403);
 	}
 
 	// --- Helpers -----------------------------------------------------------------------------

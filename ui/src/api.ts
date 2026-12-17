@@ -40,6 +40,7 @@ export interface Api {
   putSecret(id: string, name: string, value: string): Promise<Deployment>
   deleteSecret(id: string, name: string): Promise<Deployment>
   logs(id: string, query: { start: string; end: string; filter?: string; nextToken?: string }): Promise<Logs>
+  dashboardsAccess(): Promise<{ team: string }>
 }
 
 export function createApi(config: AppConfig, onSignedOut: () => void): Api {
@@ -102,5 +103,6 @@ export function createApi(config: AppConfig, onSignedOut: () => void): Api {
       if (query.nextToken) params.set('nextToken', query.nextToken)
       return request('GET', `${services(id)}/logs?${params.toString()}`)
     },
+    dashboardsAccess: () => request('POST', '/me/dashboards-access'),
   }
 }

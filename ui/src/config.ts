@@ -12,14 +12,18 @@ export interface CognitoConfig {
 export interface AppConfig {
   apiBase: string
   cognito: CognitoConfig | null
+  /** Grafana's base URL, for the per-service dashboards; null hides the Metrics button. */
+  grafanaUrl: string | null
 }
 
 function fromEnv(): AppConfig {
   const domain = import.meta.env.VITE_COGNITO_DOMAIN as string | undefined
   const clientId = import.meta.env.VITE_COGNITO_CLIENT_ID as string | undefined
+  const grafanaUrl = import.meta.env.VITE_GRAFANA_URL as string | undefined
   return {
     apiBase: (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api',
     cognito: domain && clientId ? { domain: domain.replace(/\/$/, ''), clientId } : null,
+    grafanaUrl: grafanaUrl ? grafanaUrl.replace(/\/$/, '') : null,
   }
 }
 

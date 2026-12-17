@@ -3,6 +3,7 @@ import { links, TABS, type Tab } from '../router'
 import { EnvEditor } from './EnvEditor'
 import { isSettling, useService } from './hooks'
 import { LogsViewer } from './LogsViewer'
+import { MetricsButton } from './MetricsButton'
 import { Overview } from './Overview'
 import { Revisions } from './Revisions'
 import { SecretsPanel } from './SecretsPanel'
@@ -58,6 +59,9 @@ export function ServiceDetail({ id, tab }: { id: string; tab: Tab }) {
               {data.url.replace(/^https?:\/\//, '')} ↗
             </a>
           )}
+          <span className="ml-auto">
+            <MetricsButton serviceId={id} />
+          </span>
         </div>
       </div>
       <nav className="flex gap-1 overflow-x-auto border-b border-slate-200">

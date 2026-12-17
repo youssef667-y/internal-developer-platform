@@ -1,0 +1,32 @@
+# Prometheus for local development (docker compose in this directory). The AWS deployment renders
+# its own copy from infra/modules/monitoring, with the same rules.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    environment: local
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # The control plane, started on the host with .\gradlew.bat :api:bootRun.
+  - job_name: control-plane
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:8080"]
+
+  # ALB and ECS metrics from CloudWatch, when the stack runs with the "aws" profile.
+  - job_name: yace
+    scrape_interval: 60s
+    static_configs:
+      - targets: ["yace:5000"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

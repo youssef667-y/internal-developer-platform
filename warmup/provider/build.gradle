@@ -5,6 +5,7 @@ dependencies {
 	implementation 'software.amazon.awssdk:elasticloadbalancingv2'
 	implementation 'software.amazon.awssdk:secretsmanager'
 	implementation 'software.amazon.awssdk:cloudwatchlogs'
+	implementation 'com.fasterxml.jackson.core:jackson-databind'
 	testImplementation 'org.junit.jupiter:junit-jupiter'
 	testImplementation 'org.assertj:assertj-core'
 	testImplementation 'org.mockito:mockito-core'

@@ -7,6 +7,7 @@ import com.example.minipaas.domain.DeploymentRepository;
 import com.example.minipaas.domain.Revision;
 import com.example.minipaas.domain.RevisionRepository;
 import com.example.minipaas.domain.ServiceRepository;
+import com.example.minipaas.domain.TenantRepository;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.ObservedState;
 import com.example.minipaas.provider.RoutingRef;
@@ -14,8 +15,14 @@ import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
 import com.example.minipaas.provider.FakeComputeProvider;
 import com.example.minipaas.provider.ProviderOperation;
+import com.example.minipaas.provider.dashboards.DashboardProvider;
+import com.example.minipaas.provider.dashboards.FakeDashboardProvider;
 import com.example.minipaas.provider.secrets.SecretStore;
 import com.example.minipaas.reconciler.ReconcilerEngine;
+import com.example.minipaas.reconciler.ReconcilerGauges;
+import com.example.minipaas.reconciler.ServiceDashboards;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
@@ -87,6 +94,15 @@ class ReconcilerEngineTests {
 
 	@Autowired
 	private SecretStore secretStore;
+
+	@Autowired
+	private ServiceDashboards dashboards;
+
+	@Autowired
+	private TenantRepository tenantRepository;
+
+	@Autowired
+	private DashboardProvider dashboardProvider;
 
 	private final TestRestTemplate restTemplate = new TestRestTemplate();
 	private FakeComputeProvider provider;
@@ -469,6 +485,128 @@ class ReconcilerEngineTests {
 		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
 	}
 
+	// --- Metrics ---------------------------------------------------------------------------
+
+	@Test
+	void deploymentsAndReconcilesAreMeasured() throws Exception {
+		MeterRegistry meters = new SimpleMeterRegistry();
+		ReconcilerEngine measured = engine(provider, meters);
+		UUID serviceId = createService("metered");
+
+		measured.reconcile(serviceId);
+		deploy(serviceId, "nginx:1.28");
+		provider.failNextRollout("CannotPullContainerError: image not found");
+		measured.reconcile(serviceId);
+		watchUntilFinished(measured, serviceId);
+
+		assertThat(meters.get("deployments.finished").tags("kind", "create", "result", "succeeded").counter().count())
+				.isEqualTo(1);
+		assertThat(meters.get("deployments.finished").tags("kind", "deploy", "result", "failed").counter().count())
+				.isEqualTo(1);
+		assertThat(meters.get("deployments.duration").tags("kind", "create").timer().count()).isEqualTo(1);
+		assertThat(meters.get("reconciler.reconcile").tags("mode", "deploy", "result", "success").timer().count())
+				.isEqualTo(2);
+
+		measured.reconcilePending();
+		assertThat(meters.get("reconciler.pass").tag("loop", "pending").timer().count()).isEqualTo(1);
+	}
+
+	@Test
+	void providerFailuresAreCountedAndThrottlingIsToldApart() throws Exception {
+		MeterRegistry meters = new SimpleMeterRegistry();
+		ReconcilerEngine measured = engine(provider, meters);
+		UUID serviceId = createService("throttled");
+		provider.failNext(ProviderOperation.ENSURE_SERVICE);
+
+		measured.reconcile(serviceId);
+
+		assertThat(meters.get("provider.failures").tags("operation", "ENSURE_SERVICE", "throttled", "false")
+				.counter().count()).isEqualTo(1);
+		assertThat(ReconcilerEngine.isThrottling("UPDATE_SERVICE failed: ThrottlingException: Rate exceeded")).isTrue();
+		assertThat(ReconcilerEngine.isThrottling("ENSURE_SERVICE failed: AccessDeniedException")).isFalse();
+	}
+
+	@Test
+	void gaugesReportQueueDepthAndStalledRollouts() throws Exception {
+		MeterRegistry meters = new SimpleMeterRegistry();
+		ReconcilerGauges gauges = new ReconcilerGauges(serviceRepository, deploymentRepository, meters);
+		gauges.refresh();
+		double queued = meters.get("reconciler.queue.depth").gauge().value();
+		double stalled = meters.get("reconciler.deployments.stalled").gauge().value();
+
+		UUID serviceId = createService("gauged");
+		jdbcTemplate.update("update deployments set created_at = now() - interval '1 hour' where service_id = ?",
+				serviceId);
+		gauges.refresh();
+
+		assertThat(meters.get("reconciler.queue.depth").gauge().value()).isEqualTo(queued + 1);
+		assertThat(meters.get("reconciler.deployments.stalled").gauge().value()).isEqualTo(stalled + 1);
+		assertThat(meters.get("platform.services").tag("status", "pending").gauge().value()).isPositive();
+		assertThat(meters.get("platform.service.replicas.desired").tag("service_id", serviceId.toString())
+				.gauge().value()).isEqualTo(1);
+		assertThat(meters.get("platform.service.revision.desired").tag("service_id", serviceId.toString())
+				.gauge().value()).isEqualTo(1);
+		assertThat(meters.find("platform.service.revision.live").tag("service_id", serviceId.toString()).gauge())
+				.as("no successful deployment yet").isNull();
+
+		reconciler.reconcile(serviceId);
+		gauges.refresh();
+		assertThat(meters.get("platform.service.revision.live").tag("service_id", serviceId.toString())
+				.gauge().value()).isEqualTo(1);
+		assertThat(meters.get("platform.service.replicas.running").tag("service_id", serviceId.toString())
+				.gauge().value()).isEqualTo(1);
+	}
+
+	// --- Dashboards ------------------------------------------------------------------------
+
+	@Test
+	void deployingCreatesTheDashboardInTheTenantsFolderAndTeardownDeletesIt() throws Exception {
+		FakeDashboardProvider fake = (FakeDashboardProvider) dashboardProvider;
+		UUID serviceId = createService("dashboard");
+
+		reconciler.reconcile(serviceId);
+
+		assertThat(fake.dashboard(serviceId)).hasValueSatisfying(spec -> {
+			assertThat(spec.tenantName()).isEqualTo("dev");
+			assertThat(spec.serviceName()).startsWith("dashboard-");
+		});
+
+		restTemplate.delete("http://localhost:" + port + "/services/" + serviceId);
+		for (int i = 0; i < 5 && fake.dashboard(serviceId).isPresent(); i++) {
+			expireLease(serviceId);
+			reconciler.reconcile(serviceId);
+		}
+		assertThat(fake.dashboard(serviceId)).isEmpty();
+	}
+
+	@Test
+	void aGrafanaOutageNeverFailsADeployment() throws Exception {
+		FakeDashboardProvider fake = (FakeDashboardProvider) dashboardProvider;
+		MeterRegistry meters = new SimpleMeterRegistry();
+		ReconcilerEngine measured = new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository,
+				provider, secretStore, new ServiceDashboards(fake, tenantRepository, meters), transactionManager, meters);
+		UUID serviceId = createService("grafana-down");
+		fake.failNext();
+
+		measured.reconcile(serviceId);
+
+		assertThat(status(serviceId)).isEqualTo("RUNNING");
+		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
+		assertThat(fake.dashboard(serviceId)).isEmpty();
+		assertThat(meters.get("dashboards.failures").tag("operation", "ensure").counter().count()).isEqualTo(1);
+	}
+
+	private void watchUntilFinished(ReconcilerEngine engine, UUID serviceId) {
+		for (int i = 0; i < 10; i++) {
+			String status = deploymentStatus(serviceId);
+			if (!"PENDING".equals(status) && !"IN_PROGRESS".equals(status)) {
+				return;
+			}
+			expireLease(serviceId);
+			engine.reconcile(serviceId);
+		}
+	}
+
 	// --- Several control plane instances ---------------------------------------------------
 
 	@Test
@@ -509,8 +647,12 @@ class ReconcilerEngineTests {
 	}
 
 	private ReconcilerEngine engine(ComputeProvider computeProvider) {
+		return engine(computeProvider, new SimpleMeterRegistry());
+	}
+
+	private ReconcilerEngine engine(ComputeProvider computeProvider, MeterRegistry meters) {
 		return new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
-				secretStore, transactionManager);
+				secretStore, dashboards, transactionManager, meters);
 	}
 
 	/**

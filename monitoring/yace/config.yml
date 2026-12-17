@@ -1,0 +1,45 @@
+# YACE (Yet Another CloudWatch Exporter): pulls the ALB and ECS metrics AWS publishes anyway into
+# Prometheus, so tenants instrument nothing. Only resources tagged managed-by=paas (created by the
+# control plane) are exported, and their tenant and service tags become the labels tag_tenant and
+# tag_service, which every per-service dashboard filters on.
+apiVersion: v1alpha1
+sts-region: eu-north-1
+discovery:
+  exportedTagsOnMetrics:
+    AWS/ApplicationELB: [tenant, service]
+    AWS/ECS: [tenant, service]
+  jobs:
+    - type: AWS/ApplicationELB
+      regions: [eu-north-1]
+      searchTags:
+        - key: managed-by
+          value: paas
+      period: 60
+      length: 300
+      metrics:
+        - name: RequestCount
+          statistics: [Sum]
+        - name: TargetResponseTime
+          statistics: [Average, p95]
+        - name: HTTPCode_Target_2XX_Count
+          statistics: [Sum]
+        - name: HTTPCode_Target_4XX_Count
+          statistics: [Sum]
+        - name: HTTPCode_Target_5XX_Count
+          statistics: [Sum]
+        - name: HealthyHostCount
+          statistics: [Average]
+        - name: UnHealthyHostCount
+          statistics: [Average]
+    - type: AWS/ECS
+      regions: [eu-north-1]
+      searchTags:
+        - key: managed-by
+          value: paas
+      period: 60
+      length: 300
+      metrics:
+        - name: CPUUtilization
+          statistics: [Average, Maximum]
+        - name: MemoryUtilization
+          statistics: [Average, Maximum]

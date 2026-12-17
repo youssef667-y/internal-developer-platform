@@ -1,5 +1,6 @@
 package com.example.minipaas.domain;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -30,4 +31,9 @@ public interface DeploymentRepository extends JpaRepository<Deployment, UUID> {
 			UUID serviceId, DeploymentStatus status, UUID revisionId);
 
 	List<Deployment> findByServiceIdAndStatusIn(UUID serviceId, Collection<DeploymentStatus> statuses);
+
+	/**
+	 * Deployments still under way that started before {@code createdBefore}: stalled rollouts.
+	 */
+	long countByStatusInAndCreatedAtBefore(java.util.Collection<DeploymentStatus> statuses, Instant createdBefore);
 }

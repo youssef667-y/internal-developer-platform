@@ -1,0 +1,86 @@
+# Unit tests for the alert rules: promtool test rules prometheus/tests/platform-alerts.test.yml
+rule_files:
+  - ../rules/platform-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: a reconciler that stops passing fires ReconcilerStalled
+    interval: 1m
+    input_series:
+      # Passes every minute for 10 minutes, then none.
+      - series: 'reconciler_pass_seconds_count{job="control-plane", loop="pending", instance="a"}'
+        values: '0+12x10 120x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ReconcilerStalled
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: ReconcilerStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "The reconciler has not completed a pass in 10 minutes"
+              description: "Deployments and drift correction are not happening. Check the control plane logs for a stuck call."
+
+  - name: a failing majority of deployments fires DeploymentFailureRateHigh
+    interval: 1m
+    input_series:
+      - series: 'deployments_finished_total{kind="deploy", result="failed"}'
+        values: '0+1x40'
+      - series: 'deployments_finished_total{kind="deploy", result="succeeded"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: DeploymentFailureRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "More than half of the last 30 minutes' deployments failed"
+              description: "100% of deployments failed. A bad base image, a registry outage or a quota limit can cause this across tenants."
+
+  - name: a few failures among many successes do not alert
+    interval: 1m
+    input_series:
+      - series: 'deployments_finished_total{kind="deploy", result="failed"}'
+        values: '0+1x40'
+      - series: 'deployments_finished_total{kind="deploy", result="succeeded"}'
+        values: '0+5x40'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: DeploymentFailureRateHigh
+        exp_alerts: []
+
+  - name: an unreachable control plane fires ControlPlaneDown
+    interval: 1m
+    input_series:
+      - series: 'up{job="control-plane", instance="a"}'
+        values: '1 1 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ControlPlaneDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: control-plane
+              instance: a
+            exp_annotations:
+              summary: "Control plane a cannot be scraped"
+              description: "Prometheus has not reached the control plane for 2 minutes. Deploys and reconciling are stopped on this instance."
+
+  - name: throttling is reported apart from other AWS errors
+    interval: 1m
+    input_series:
+      - series: 'provider_failures_total{operation="ENSURE_SERVICE", throttled="true"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AwsThrottling
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "AWS is throttling the control plane"
+              description: "API rate limits are being hit. Consider a longer resync interval or fewer services per pass."
