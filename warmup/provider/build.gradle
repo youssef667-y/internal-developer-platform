@@ -4,6 +4,7 @@ dependencies {
 	implementation 'software.amazon.awssdk:ecs'
 	implementation 'software.amazon.awssdk:elasticloadbalancingv2'
 	implementation 'software.amazon.awssdk:secretsmanager'
+	implementation 'software.amazon.awssdk:cloudwatchlogs'
 	testImplementation 'org.junit.jupiter:junit-jupiter'
 	testImplementation 'org.assertj:assertj-core'
 	testImplementation 'org.mockito:mockito-core'

@@ -7,5 +7,6 @@ public enum ProviderOperation {
 	OBSERVE,
 	DELETE_SERVICE,
 	PUT_SECRET,
-	DELETE_SECRETS
+	DELETE_SECRETS,
+	READ_LOGS
 }

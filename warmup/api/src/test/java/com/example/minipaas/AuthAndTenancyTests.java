@@ -169,6 +169,7 @@ class AuthAndTenancyTests {
 		attempts.add(call(HttpMethod.GET, "/services/" + id + "/deployments", beta, null));
 		attempts.add(call(HttpMethod.GET, "/services/" + id + "/env", beta, null));
 		attempts.add(call(HttpMethod.GET, "/services/" + id + "/secrets", beta, null));
+		attempts.add(call(HttpMethod.GET, "/services/" + id + "/logs", beta, null));
 		attempts.add(call(HttpMethod.POST, "/services/" + id + "/deploy", beta, "{\"image\":\"evil:latest\"}"));
 		attempts.add(call(HttpMethod.POST, "/services/" + id + "/rollback", beta, null));
 		attempts.add(call(HttpMethod.PUT, "/services/" + id + "/env", beta, "{\"env\":{\"EVIL\":\"1\"}}"));

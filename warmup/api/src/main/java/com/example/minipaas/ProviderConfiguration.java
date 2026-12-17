@@ -3,7 +3,10 @@ package com.example.minipaas;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.FakeComputeProvider;
 import com.example.minipaas.provider.ecs.EcsComputeProvider;
+import com.example.minipaas.provider.ecs.CloudWatchLogSource;
 import com.example.minipaas.provider.ecs.EcsSettings;
+import com.example.minipaas.provider.logs.FakeLogSource;
+import com.example.minipaas.provider.logs.LogSource;
 import com.example.minipaas.provider.secrets.FakeSecretStore;
 import com.example.minipaas.provider.secrets.SecretStore;
 import com.example.minipaas.provider.secrets.SecretsManagerSecretStore;
@@ -20,7 +23,8 @@ import org.springframework.validation.annotation.Validated;
 
 /**
  * Selects the providers with {@code provider.type}: {@code fake} (default, in memory) or
- * {@code ecs} (real AWS: ECS Fargate for compute and Secrets Manager for secrets, configured
+ * {@code ecs} (real AWS: ECS Fargate for compute, Secrets Manager for secrets and CloudWatch Logs
+ * for logs, configured
  * through {@code provider.ecs.*}).
  */
 @Configuration(proxyBeanMethods = false)
@@ -36,6 +40,12 @@ public class ProviderConfiguration {
 	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
 	SecretStore fakeSecretStore() {
 		return new FakeSecretStore();
+	}
+
+	@Bean
+	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
+	LogSource fakeLogSource() {
+		return new FakeLogSource();
 	}
 
 	@Configuration(proxyBeanMethods = false)
@@ -58,6 +68,14 @@ public class ProviderConfiguration {
 		@Bean
 		SecretStore secretsManagerSecretStore(EcsProviderProperties properties) {
 			return SecretsManagerSecretStore.forRegion(properties.region());
+		}
+
+		/**
+		 * Container logs, from the log group the task definitions write to.
+		 */
+		@Bean
+		LogSource cloudWatchLogSource(EcsProviderProperties properties) {
+			return CloudWatchLogSource.forSettings(properties.toSettings());
 		}
 	}
 

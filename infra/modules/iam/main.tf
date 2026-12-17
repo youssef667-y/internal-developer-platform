@@ -197,6 +197,14 @@ data "aws_iam_policy_document" "control_plane" {
     resources = ["*"]
   }
 
+  # The logs endpoint (Phase 2) reads container output, from this one log group only.
+  statement {
+    sid       = "ReadTenantServiceLogs"
+    effect    = "Allow"
+    actions   = ["logs:FilterLogEvents"]
+    resources = ["${var.services_log_group_arn}:*"]
+  }
+
   statement {
     sid       = "PassOnlyEcsTaskRoles"
     effect    = "Allow"

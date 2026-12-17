@@ -217,6 +217,17 @@ Invoke-RestMethod -Method Delete -Uri "http://localhost:8080/services/$($service
 
 If Secrets Manager cannot be reached, the API answers `502 PROVIDER_UNAVAILABLE` and changes nothing. Deleting the service schedules its secrets for deletion with a 7-day recovery window, after its ECS service is gone.
 
+### Logs
+
+Read a service's container output, oldest first. By default this is the last 15 minutes, up to 200 lines. `start` and `end` take ISO-8601 instants, `limit` goes up to 1000, `filter` takes a CloudWatch Logs filter pattern such as `ERROR`, and `nextToken` continues a long result:
+
+```powershell
+(Invoke-RestMethod "http://localhost:8080/services/$($service.id)/logs?filter=ERROR").lines |
+  Format-Table timestamp, taskId, message
+```
+
+With the ECS provider, lines come from CloudWatch Logs: the task definitions' `awslogs` driver writes them to streams named `<family>/app/<task id>`, and the API reads only the streams of the requested service. The control-plane role may call `logs:FilterLogEvents` on that one log group. With the fake provider there are no containers, so the endpoint returns a single explanatory line.
+
 ### Revisions and rollback
 
 Every deploy that changes the image or configuration creates a new **immutable** revision; the database rejects updates to a revision. List them newest first. `desired` marks the revision the service should run; `live` marks the revision of its last successful deployment:

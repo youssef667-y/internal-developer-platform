@@ -44,6 +44,7 @@ module "iam" {
 
   name                                 = "${var.project_name}-${var.environment}"
   control_plane_trusted_principal_arns = var.control_plane_trusted_principal_arns
+  services_log_group_arn               = module.ecs_cluster.services_log_group_arn
   tags                                 = local.common_tags
 }
 
