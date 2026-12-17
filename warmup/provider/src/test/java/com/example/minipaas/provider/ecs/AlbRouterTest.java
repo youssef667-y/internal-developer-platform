@@ -164,7 +164,7 @@ class AlbRouterTest {
 		targetGroupExists("/health");
 		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(rules(ruleFor(HOST, TARGET_GROUP_ARN)));
 
-		router.delete(spec);
+		assertThat(router.delete(spec)).isTrue();
 
 		verify(elb).deleteRule(DeleteRuleRequest.builder().ruleArn(RULE_ARN).build());
 		verify(elb).deleteTargetGroup(DeleteTargetGroupRequest.builder().targetGroupArn(TARGET_GROUP_ARN).build());
@@ -175,7 +175,7 @@ class AlbRouterTest {
 		targetGroupMissing();
 		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(rules());
 
-		router.delete(spec);
+		assertThat(router.delete(spec)).isTrue();
 
 		verify(elb, never()).deleteRule(any(DeleteRuleRequest.class));
 		verify(elb, never()).deleteTargetGroup(any(DeleteTargetGroupRequest.class));

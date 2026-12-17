@@ -3,16 +3,35 @@ package com.example.minipaas;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.example.minipaas.domain.DeploymentRepository;
+import com.example.minipaas.domain.Revision;
+import com.example.minipaas.domain.RevisionRepository;
+import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.provider.ComputeProvider;
+import com.example.minipaas.provider.ObservedState;
+import com.example.minipaas.provider.RoutingRef;
+import com.example.minipaas.provider.ServiceSpec;
+import com.example.minipaas.provider.TaskDefinitionRef;
 import com.example.minipaas.provider.FakeComputeProvider;
 import com.example.minipaas.provider.ProviderOperation;
-import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.reconciler.ReconcilerEngine;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -21,22 +40,22 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 
 /**
- * Reconciler behaviour against the fake provider and a real Postgres. The scheduled resync is
- * disabled so that each test drives the reconciler explicitly. Times written to the database
- * come from the JVM clock, which the reconciler also uses, so a skewed Docker VM clock cannot
- * affect the results.
+ * Reconciler behaviour against the fake provider and a real Postgres. Scheduling is disabled so
+ * that each test drives the reconciler explicitly. Times written to the database come from the
+ * JVM clock, which the reconciler also uses, so a skewed Docker VM clock cannot affect results.
  */
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "reconciler.schedule.cron=-")
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "reconciler.scheduling.enabled=false")
+@Import(TestcontainersConfiguration.class)
 class ReconcilerEngineTests {
-
-	private static final UUID DEV_TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
 
 	@LocalServerPort
 	private int port;
@@ -53,6 +72,18 @@ class ReconcilerEngineTests {
 	@Autowired
 	private ComputeProvider computeProvider;
 
+	@Autowired
+	private ServiceRepository serviceRepository;
+
+	@Autowired
+	private RevisionRepository revisionRepository;
+
+	@Autowired
+	private DeploymentRepository deploymentRepository;
+
+	@Autowired
+	private PlatformTransactionManager transactionManager;
+
 	private final TestRestTemplate restTemplate = new TestRestTemplate();
 	private FakeComputeProvider provider;
 
@@ -67,23 +98,29 @@ class ReconcilerEngineTests {
 		provider.clearFailures();
 	}
 
+	// --- Converging and leases -------------------------------------------------------------
+
 	@Test
 	void convergesNewServiceAndReleasesTheLease() throws Exception {
 		UUID serviceId = createService("converge");
+		assertThat(deploymentStatus(serviceId)).as("creating a service deploys it").isEqualTo("PENDING");
 
 		assertThat(reconciler.reconcile(serviceId)).isTrue();
 
 		assertThat(status(serviceId)).isEqualTo("RUNNING");
 		assertThat(observedGeneration(serviceId)).isEqualTo(1L);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
 		assertThat(jdbcTemplate.queryForObject("select url from services where id = ?", String.class, serviceId))
 				.matches("http://converge-\\d+\\.fake\\.local");
+		assertThat(jdbcTemplate.queryForObject("select running_replicas from services where id = ?", Integer.class,
+				serviceId)).isEqualTo(1);
 		assertThat(lockedUntil(serviceId)).isNull();
 		assertThat(leaseToken(serviceId)).isNull();
-		assertThat(provider.observe(spec(serviceId)).deploymentComplete()).isTrue();
+		assertThat(provider.runningRevision(serviceId)).isEqualTo(desiredRevisionId(serviceId).toString());
 	}
 
 	@Test
-	void failedDeployIsRecordedBacksOffAndRecovers() throws Exception {
+	void providerErrorIsRetriedWithBackoffWithoutFailingTheDeployment() throws Exception {
 		UUID serviceId = createService("backoff");
 		reconciler.reconcile(serviceId);
 		deploy(serviceId, "nginx:1.28");
@@ -91,14 +128,17 @@ class ReconcilerEngineTests {
 
 		assertThat(reconciler.reconcile(serviceId)).isTrue();
 		assertThat(status(serviceId)).isEqualTo("DEGRADED");
-		assertThat(deploymentStatus(serviceId)).isEqualTo("FAILED");
+		assertThat(lastError(serviceId)).contains("ENSURE_SERVICE");
+		assertThat(deploymentStatus(serviceId)).as("errors are retried, not final").isEqualTo("PENDING");
+		assertThat(deploymentError(serviceId)).contains("ENSURE_SERVICE");
 		assertThat(attempts(serviceId)).isEqualTo(1);
 		assertThat(lockedUntil(serviceId)).isAfter(Instant.now());
 		assertThat(reconciler.reconcile(serviceId)).as("claim while backing off").isFalse();
 
-		expireBackoff(serviceId);
+		expireLease(serviceId);
 		assertThat(reconciler.reconcile(serviceId)).isTrue();
 		assertThat(status(serviceId)).isEqualTo("RUNNING");
+		assertThat(lastError(serviceId)).isNull();
 		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
 		assertThat(attempts(serviceId)).isZero();
 		assertThat(lockedUntil(serviceId)).isNull();
@@ -111,7 +151,7 @@ class ReconcilerEngineTests {
 
 		reconciler.reconcile(serviceId);
 		Duration firstDelay = Duration.between(Instant.now(), lockedUntil(serviceId));
-		expireBackoff(serviceId);
+		expireLease(serviceId);
 		reconciler.reconcile(serviceId);
 		Duration secondDelay = Duration.between(Instant.now(), lockedUntil(serviceId));
 
@@ -133,24 +173,6 @@ class ReconcilerEngineTests {
 	}
 
 	@Test
-	void failedTeardownStaysDeletingAndIsRetried() throws Exception {
-		UUID serviceId = createService("teardown");
-		reconciler.reconcile(serviceId);
-		delete(serviceId);
-		provider.failNext(ProviderOperation.DELETE_SERVICE);
-
-		assertThat(reconciler.reconcile(serviceId)).isTrue();
-		assertThat(status(serviceId)).isEqualTo("DELETING");
-		assertThat(provider.observe(spec(serviceId)).exists()).as("not redeployed").isTrue();
-
-		expireBackoff(serviceId);
-		assertThat(reconciler.reconcile(serviceId)).isTrue();
-		assertThat(status(serviceId)).isEqualTo("DELETED");
-		assertThat(provider.observe(spec(serviceId)).exists()).isFalse();
-		assertThat(reconciler.reconcile(serviceId)).as("claim after deletion").isFalse();
-	}
-
-	@Test
 	void liveLeaseOfAnotherReconcilerIsRespected() throws Exception {
 		UUID serviceId = createService("leased");
 		setLease(serviceId, UUID.randomUUID(), Instant.now().plusSeconds(60));
@@ -158,7 +180,7 @@ class ReconcilerEngineTests {
 		assertThat(reconciler.reconcile(serviceId)).isFalse();
 
 		assertThat(status(serviceId)).isEqualTo("PENDING");
-		assertThat(provider.observe(spec(serviceId)).exists()).isFalse();
+		assertThat(provider.runningRevision(serviceId)).isNull();
 	}
 
 	@Test
@@ -183,6 +205,7 @@ class ReconcilerEngineTests {
 
 		assertThat(status(serviceId)).isEqualTo("PENDING");
 		assertThat(observedGeneration(serviceId)).isZero();
+		assertThat(deploymentStatus(serviceId)).isEqualTo("PENDING");
 		assertThat(leaseToken(serviceId)).isEqualTo(takeoverToken);
 	}
 
@@ -197,12 +220,312 @@ class ReconcilerEngineTests {
 		assertThat(observedGeneration(serviceId)).isEqualTo(1L);
 		assertThat(status(serviceId)).isEqualTo("DEPLOYING");
 		assertThat(desiredImage(serviceId)).isEqualTo("nginx:1.28");
+		assertThat(firstDeployment(serviceId, "status")).isEqualTo("FAILED");
+		assertThat(firstDeployment(serviceId, "error")).startsWith("Superseded by deployment");
 
 		assertThat(reconciler.reconcile(serviceId)).isTrue();
 		assertThat(observedGeneration(serviceId)).isEqualTo(2L);
 		assertThat(status(serviceId)).isEqualTo("RUNNING");
 		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
 	}
+
+	// --- Deployment tracking (Day 7) -------------------------------------------------------
+
+	@Test
+	void rolloutInProgressIsWatchedWithoutCountingAsAFailure() throws Exception {
+		UUID serviceId = createService("rollout");
+		provider.setRolloutObserves(2);
+
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("DEPLOYING");
+		assertThat(deploymentStatus(serviceId)).isEqualTo("IN_PROGRESS");
+		assertThat(attempts(serviceId)).isZero();
+		assertThat(lockedUntil(serviceId)).as("looked at again shortly")
+				.isBetween(Instant.now().plusSeconds(5), Instant.now().plusSeconds(15));
+		assertThat(reconciler.reconcile(serviceId)).as("not before the check interval").isFalse();
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("IN_PROGRESS");
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
+		assertThat(status(serviceId)).isEqualTo("RUNNING");
+		assertThat(provider.rollouts(serviceId)).as("pushed once, then only watched").isEqualTo(1);
+	}
+
+	@Test
+	void brokenImageFailsTheDeploymentAndThePreviousRevisionKeepsServing() throws Exception {
+		UUID serviceId = createService("broken");
+		reconciler.reconcile(serviceId);
+		UUID goodRevision = desiredRevisionId(serviceId);
+		deploy(serviceId, "nginx:does-not-exist");
+		provider.failNextRollout("ECS deployment circuit breaker: tasks failed to start.");
+
+		reconciler.reconcile(serviceId);
+
+		assertThat(deploymentStatus(serviceId)).isEqualTo("FAILED");
+		assertThat(deploymentError(serviceId)).contains("circuit breaker");
+		assertThat(status(serviceId)).isEqualTo("DEGRADED");
+		assertThat(lastError(serviceId)).contains("circuit breaker");
+		assertThat(observedGeneration(serviceId)).as("the failed generation is not retried").isEqualTo(2L);
+		assertThat(attempts(serviceId)).isZero();
+		assertThat(provider.runningRevision(serviceId)).isEqualTo(goodRevision.toString());
+
+		JsonNode conditions = conditions(serviceId);
+		assertThat(condition(conditions, "Progressing")).isEqualTo("False/DeploymentFailed");
+		assertThat(condition(conditions, "Available")).isEqualTo("True/TasksRunning");
+		assertThat(condition(conditions, "Degraded")).isEqualTo("True/DeploymentFailed");
+
+		// A resync keeps the previous revision running and never pushes the broken one again.
+		reconciler.reconcile(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(provider.rollouts(serviceId)).isEqualTo(2);
+		assertThat(provider.runningRevision(serviceId)).isEqualTo(goodRevision.toString());
+		assertThat(deploymentStatus(serviceId)).isEqualTo("FAILED");
+
+		// Deploying a fixed revision is the way forward.
+		deploy(serviceId, "nginx:1.28");
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("RUNNING");
+		assertThat(lastError(serviceId)).isNull();
+		assertThat(condition(conditions(serviceId), "Degraded")).isEqualTo("False/AsExpected");
+	}
+
+	@Test
+	void rollbackNoticedWhileWatchingFailsTheDeployment() throws Exception {
+		UUID serviceId = createService("rolled-back");
+		reconciler.reconcile(serviceId);
+		UUID goodRevision = desiredRevisionId(serviceId);
+		provider.setRolloutObserves(5);
+		deploy(serviceId, "nginx:1.28");
+		reconciler.reconcile(serviceId);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("IN_PROGRESS");
+
+		// ECS rolls back and the failed deployment drains before the reconciler looks again.
+		provider.rollBack(serviceId, "tasks failed health checks");
+		provider.forgetFailedRollouts();
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+
+		assertThat(deploymentStatus(serviceId)).isEqualTo("FAILED");
+		assertThat(deploymentError(serviceId)).startsWith("Rollout was rolled back");
+		assertThat(status(serviceId)).isEqualTo("DEGRADED");
+		assertThat(provider.runningRevision(serviceId)).isEqualTo(goodRevision.toString());
+	}
+
+	@Test
+	void failedFirstDeploymentIsNotRetried() throws Exception {
+		UUID serviceId = createService("first-broken");
+		provider.failNextRollout("tasks failed to start");
+
+		reconciler.reconcile(serviceId);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("FAILED");
+		assertThat(status(serviceId)).isEqualTo("DEGRADED");
+
+		reconciler.reconcile(serviceId);
+		assertThat(provider.rollouts(serviceId)).as("nothing to keep serving, so only observed").isEqualTo(1);
+		assertThat(condition(conditions(serviceId), "Available")).isEqualTo("False/NoTasksRunning");
+	}
+
+	@Test
+	void newServiceReportsPendingConditions() throws Exception {
+		UUID serviceId = createService("conditions");
+
+		JsonNode conditions = conditions(serviceId);
+
+		assertThat(condition(conditions, "Progressing")).isEqualTo("True/DeploymentPending");
+		assertThat(condition(conditions, "Available")).isEqualTo("Unknown/NotObserved");
+		assertThat(condition(conditions, "Degraded")).isEqualTo("False/AsExpected");
+	}
+
+	// --- Deletion and drift (Day 8) --------------------------------------------------------
+
+	@Test
+	void teardownIsCheckedUntilTheProviderIsDone() throws Exception {
+		UUID serviceId = createService("teardown-steps");
+		reconciler.reconcile(serviceId);
+		provider.setDeletionSteps(2);
+		delete(serviceId);
+
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("DELETING");
+		assertThat(attempts(serviceId)).as("waiting is not failing").isZero();
+		assertThat(provider.runningRevision(serviceId)).isNull();
+		assertThat(provider.hasRouting(serviceId)).isTrue();
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("DELETING");
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("DELETED");
+		assertThat(provider.hasRouting(serviceId)).isFalse();
+		assertThat(reconciler.reconcile(serviceId)).as("claim after deletion").isFalse();
+	}
+
+	@Test
+	void failedTeardownStaysDeletingAndIsRetried() throws Exception {
+		UUID serviceId = createService("teardown");
+		reconciler.reconcile(serviceId);
+		delete(serviceId);
+		provider.failNext(ProviderOperation.DELETE_SERVICE);
+
+		assertThat(reconciler.reconcile(serviceId)).isTrue();
+		assertThat(status(serviceId)).isEqualTo("DELETING");
+		assertThat(lastError(serviceId)).contains("DELETE_SERVICE");
+		assertThat(provider.runningRevision(serviceId)).as("not redeployed").isNotNull();
+
+		expireLease(serviceId);
+		assertThat(reconciler.reconcile(serviceId)).isTrue();
+		assertThat(status(serviceId)).isEqualTo("DELETED");
+		assertThat(provider.runningRevision(serviceId)).isNull();
+	}
+
+	@Test
+	void serviceDeletedByHandIsRestored() throws Exception {
+		UUID serviceId = createService("drift");
+		reconciler.reconcile(serviceId);
+		provider.deleteExternally(serviceId);
+		provider.setRolloutObserves(1);
+
+		reconciler.reconcile(serviceId);
+		assertThat(provider.runningRevision(serviceId)).isEqualTo(desiredRevisionId(serviceId).toString());
+		assertThat(status(serviceId)).isEqualTo("DEPLOYING");
+		assertThat(condition(conditions(serviceId), "Progressing")).isEqualTo("True/Restoring");
+		assertThat(deploymentStatus(serviceId)).as("drift repair is not a new deployment").isEqualTo("SUCCEEDED");
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("RUNNING");
+	}
+
+	@Test
+	void serviceDeletedByHandDuringARolloutIsRecreated() throws Exception {
+		UUID serviceId = createService("drift-rollout");
+		provider.setRolloutObserves(1);
+		reconciler.reconcile(serviceId);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("IN_PROGRESS");
+		provider.deleteExternally(serviceId);
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(provider.runningRevision(serviceId)).isNotNull();
+		assertThat(deploymentStatus(serviceId)).isEqualTo("IN_PROGRESS");
+
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
+	}
+
+	// --- Several control plane instances ---------------------------------------------------
+
+	@Test
+	void twoReconcilersNeverWorkOnTheSameServiceAtOnce() throws Exception {
+		List<UUID> serviceIds = new ArrayList<>();
+		for (int i = 0; i < 12; i++) {
+			serviceIds.add(createService("pair" + i));
+		}
+		ConcurrencyCheckingProvider checked = new ConcurrencyCheckingProvider(provider);
+		List<ReconcilerEngine> engines = List.of(engine(checked), engine(checked));
+		ExecutorService pool = Executors.newFixedThreadPool(engines.size());
+		CountDownLatch start = new CountDownLatch(1);
+		try {
+			List<Future<?>> runs = new ArrayList<>();
+			for (ReconcilerEngine engine : engines) {
+				runs.add(pool.submit(() -> {
+					start.await();
+					for (int round = 0; round < 3; round++) {
+						serviceIds.forEach(engine::reconcile);
+					}
+					return null;
+				}));
+			}
+			start.countDown();
+			for (Future<?> run : runs) {
+				run.get(60, TimeUnit.SECONDS);
+			}
+		} finally {
+			pool.shutdownNow();
+		}
+
+		assertThat(checked.overlaps.get()).as("services worked on by both reconcilers at once").isZero();
+		assertThat(checked.calls.get()).as("both reconcilers did work").isGreaterThan(serviceIds.size());
+		for (UUID serviceId : serviceIds) {
+			assertThat(status(serviceId)).isEqualTo("RUNNING");
+			assertThat(provider.rollouts(serviceId)).isEqualTo(1);
+		}
+	}
+
+	private ReconcilerEngine engine(ComputeProvider computeProvider) {
+		return new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
+				transactionManager);
+	}
+
+	/**
+	 * Counts provider calls that arrive for a service while another call for the same service is
+	 * still running. Each call is slowed down to widen the window for such overlaps.
+	 */
+	private static final class ConcurrencyCheckingProvider implements ComputeProvider {
+
+		private final ComputeProvider delegate;
+		private final Set<UUID> busy = ConcurrentHashMap.newKeySet();
+		private final AtomicInteger overlaps = new AtomicInteger();
+		private final AtomicInteger calls = new AtomicInteger();
+
+		ConcurrencyCheckingProvider(ComputeProvider delegate) {
+			this.delegate = delegate;
+		}
+
+		@Override
+		public TaskDefinitionRef ensureTaskDefinition(ServiceSpec spec, Revision revision) {
+			return checked(spec, () -> delegate.ensureTaskDefinition(spec, revision));
+		}
+
+		@Override
+		public RoutingRef ensureRouting(ServiceSpec spec) {
+			return checked(spec, () -> delegate.ensureRouting(spec));
+		}
+
+		@Override
+		public void ensureService(ServiceSpec spec, TaskDefinitionRef taskDefinition, RoutingRef routing, int replicas) {
+			checked(spec, () -> {
+				delegate.ensureService(spec, taskDefinition, routing, replicas);
+				return null;
+			});
+		}
+
+		@Override
+		public ObservedState observe(ServiceSpec spec, TaskDefinitionRef expected) {
+			return checked(spec, () -> delegate.observe(spec, expected));
+		}
+
+		@Override
+		public boolean deleteService(ServiceSpec spec) {
+			return checked(spec, () -> delegate.deleteService(spec));
+		}
+
+		private <T> T checked(ServiceSpec spec, Supplier<T> call) {
+			calls.incrementAndGet();
+			if (!busy.add(spec.serviceId())) {
+				overlaps.incrementAndGet();
+				return call.get();
+			}
+			try {
+				Thread.sleep(5);
+				return call.get();
+			} catch (InterruptedException interrupted) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException(interrupted);
+			} finally {
+				busy.remove(spec.serviceId());
+			}
+		}
+	}
+
+	// --- Helpers ---------------------------------------------------------------------------
 
 	private void drainPendingWork() {
 		for (int pass = 0; pass < 10 && reconciler.reconcilePending() > 0; pass++) {
@@ -224,17 +547,32 @@ class ReconcilerEngineTests {
 	}
 
 	private void deploy(UUID serviceId, String image) {
-		restTemplate.postForEntity(
+		ResponseEntity<String> response = restTemplate.postForEntity(
 				url("/services/" + serviceId + "/deploy"),
 				json("""
 						{"image":"%s","cpu":256,"memory":512,"port":8080,
 						"healthCheckPath":"/health","replicas":1}
 						""".formatted(image)),
 				String.class);
+		assertThat(response.getStatusCode().is2xxSuccessful()).as(response.getBody()).isTrue();
 	}
 
 	private void delete(UUID serviceId) {
 		restTemplate.exchange(url("/services/" + serviceId), HttpMethod.DELETE, null, String.class);
+	}
+
+	private JsonNode conditions(UUID serviceId) throws Exception {
+		String body = restTemplate.getForObject(url("/services/" + serviceId), String.class);
+		return objectMapper.readTree(body).get("conditions");
+	}
+
+	private static String condition(JsonNode conditions, String type) {
+		for (JsonNode condition : conditions) {
+			if (type.equals(condition.get("type").asText())) {
+				return condition.get("status").asText() + "/" + condition.get("reason").asText();
+			}
+		}
+		throw new AssertionError("no condition " + type + " in " + conditions);
 	}
 
 	private void setLease(UUID serviceId, UUID leaseToken, Instant lockedUntil) {
@@ -242,17 +580,17 @@ class ReconcilerEngineTests {
 				leaseToken, Timestamp.from(lockedUntil), serviceId);
 	}
 
-	private void expireBackoff(UUID serviceId) {
+	private void expireLease(UUID serviceId) {
 		jdbcTemplate.update("update services set locked_until = ? where id = ?",
 				Timestamp.from(Instant.now().minusSeconds(1)), serviceId);
 	}
 
-	private ServiceSpec spec(UUID serviceId) {
-		return new ServiceSpec(serviceId, DEV_TENANT_ID, "spec", 8080, "/health");
-	}
-
 	private String status(UUID serviceId) {
 		return jdbcTemplate.queryForObject("select status from services where id = ?", String.class, serviceId);
+	}
+
+	private String lastError(UUID serviceId) {
+		return jdbcTemplate.queryForObject("select last_error from services where id = ?", String.class, serviceId);
 	}
 
 	private Long generation(UUID serviceId) {
@@ -279,6 +617,11 @@ class ReconcilerEngineTests {
 		return jdbcTemplate.queryForObject("select lease_token from services where id = ?", UUID.class, serviceId);
 	}
 
+	private UUID desiredRevisionId(UUID serviceId) {
+		return jdbcTemplate.queryForObject(
+				"select desired_revision_id from services where id = ?", UUID.class, serviceId);
+	}
+
 	private String desiredImage(UUID serviceId) {
 		return jdbcTemplate.queryForObject("""
 				select r.image from services s join revisions r on r.id = s.desired_revision_id
@@ -287,8 +630,23 @@ class ReconcilerEngineTests {
 	}
 
 	private String deploymentStatus(UUID serviceId) {
+		return latestDeployment(serviceId, "status");
+	}
+
+	private String deploymentError(UUID serviceId) {
+		return latestDeployment(serviceId, "error");
+	}
+
+	private String latestDeployment(UUID serviceId, String column) {
 		return jdbcTemplate.queryForObject(
-				"select status from deployments where service_id = ?", String.class, serviceId);
+				"select " + column + " from deployments where service_id = ? order by created_at desc limit 1",
+				String.class, serviceId);
+	}
+
+	private String firstDeployment(UUID serviceId, String column) {
+		return jdbcTemplate.queryForObject(
+				"select " + column + " from deployments where service_id = ? order by created_at limit 1",
+				String.class, serviceId);
 	}
 
 	private String url(String path) {

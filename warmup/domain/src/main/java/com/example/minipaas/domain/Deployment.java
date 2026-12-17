@@ -35,6 +35,9 @@ public class Deployment {
 	@Column(name = "error")
 	private String error;
 
+	@Column(name = "created_at", nullable = false)
+	private Instant createdAt;
+
 	protected Deployment() {
 	}
 
@@ -43,24 +46,67 @@ public class Deployment {
 		this.serviceId = serviceId;
 		this.revisionId = revisionId;
 		this.status = DeploymentStatus.PENDING;
+		this.createdAt = Instant.now();
 	}
 
+	/**
+	 * Whether the deployment is still under way: {@code PENDING} until the provider accepts the
+	 * change, then {@code IN_PROGRESS} until the rollout finishes.
+	 */
+	public boolean isActive() {
+		return status == DeploymentStatus.PENDING || status == DeploymentStatus.IN_PROGRESS;
+	}
+
+	/**
+	 * The provider accepted the change and the rollout started. Only the first call counts.
+	 */
 	public void start() {
+		if (status != DeploymentStatus.PENDING) {
+			return;
+		}
 		this.status = DeploymentStatus.IN_PROGRESS;
 		this.startedAt = Instant.now();
 		this.error = null;
 	}
 
 	public void succeed() {
+		if (!isActive()) {
+			return;
+		}
+		if (startedAt == null) {
+			this.startedAt = Instant.now();
+		}
 		this.status = DeploymentStatus.SUCCEEDED;
 		this.finishedAt = Instant.now();
 		this.error = null;
 	}
 
+	/**
+	 * Ends the deployment as failed. Terminal: a failed deployment is not retried.
+	 */
 	public void fail(String message) {
+		if (!isActive()) {
+			return;
+		}
 		this.status = DeploymentStatus.FAILED;
 		this.finishedAt = Instant.now();
 		this.error = message;
+	}
+
+	/**
+	 * A newer deployment of the same service replaced this one before it finished.
+	 */
+	public void supersede(UUID newerDeploymentId) {
+		fail("Superseded by deployment " + newerDeploymentId + " before it finished");
+	}
+
+	/**
+	 * Records a retryable error (for example AWS throttling) without ending the deployment.
+	 */
+	public void recordError(String message) {
+		if (isActive()) {
+			this.error = message;
+		}
 	}
 
 	public void rollback() {
@@ -75,4 +121,5 @@ public class Deployment {
 	public Instant getStartedAt() { return startedAt; }
 	public Instant getFinishedAt() { return finishedAt; }
 	public String getError() { return error; }
+	public Instant getCreatedAt() { return createdAt; }
 }

@@ -6,7 +6,9 @@ import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.domain.Deployment;
 import com.example.minipaas.domain.DeploymentRepository;
+import com.example.minipaas.domain.DeploymentStatus;
 import com.example.minipaas.provider.ecs.FargateTaskSize;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -16,6 +18,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class ServiceApplicationService {
 
 	private static final UUID DEV_TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
+	private static final List<DeploymentStatus> ACTIVE_DEPLOYMENT_STATUSES =
+			List.of(DeploymentStatus.PENDING, DeploymentStatus.IN_PROGRESS);
 	private final ServiceRepository serviceRepository;
 	private final RevisionRepository revisionRepository;
 	private final DeploymentRepository deploymentRepository;
@@ -50,17 +54,18 @@ public class ServiceApplicationService {
 		revisionRepository.saveAndFlush(revision);
 		service.setDesiredRevision(revision.getId());
 		serviceRepository.saveAndFlush(service);
-		return ServiceResponse.from(service);
+		deploymentRepository.save(new Deployment(service.getId(), revision.getId()));
+		return toResponse(service);
 	}
 
 	@Transactional(readOnly = true)
 	public Page<ServiceResponse> list(Pageable pageable) {
-		return serviceRepository.findByTenantId(DEV_TENANT_ID, pageable).map(ServiceResponse::from);
+		return serviceRepository.findByTenantId(DEV_TENANT_ID, pageable).map(this::toResponse);
 	}
 
 	@Transactional(readOnly = true)
 	public ServiceResponse get(UUID id) {
-		return ServiceResponse.from(findService(id));
+		return toResponse(findService(id));
 	}
 
 	@Transactional
@@ -96,14 +101,17 @@ public class ServiceApplicationService {
 		int replicas = request.replicas() == null ? service.getReplicas() : request.replicas();
 		service.requestDeployment(revision.getId(), replicas);
 		serviceRepository.saveAndFlush(service);
-		Deployment deployment = deploymentRepository.save(new Deployment(serviceId, revision.getId()));
-		return DeploymentResponse.from(deployment);
+		Deployment deployment = new Deployment(serviceId, revision.getId());
+		// Only the latest deployment is rolled out; earlier ones still under way end here.
+		deploymentRepository.findByServiceIdAndStatusIn(serviceId, ACTIVE_DEPLOYMENT_STATUSES)
+				.forEach(active -> active.supersede(deployment.getId()));
+		return DeploymentResponse.from(deploymentRepository.save(deployment));
 	}
 
 	@Transactional(readOnly = true)
 	public Page<DeploymentResponse> deployments(UUID serviceId, Pageable pageable) {
 		findService(serviceId);
-		return deploymentRepository.findByServiceIdOrderByStartedAtDesc(serviceId, pageable)
+		return deploymentRepository.findByServiceIdOrderByCreatedAtDesc(serviceId, pageable)
 				.map(DeploymentResponse::from);
 	}
 
@@ -112,7 +120,15 @@ public class ServiceApplicationService {
 		Service service = findService(serviceId);
 		service.markDeleting();
 		serviceRepository.save(service);
-		return ServiceResponse.from(service);
+		return toResponse(service);
+	}
+
+	private ServiceResponse toResponse(Service service) {
+		Deployment latest = deploymentRepository.findFirstByServiceIdOrderByCreatedAtDesc(service.getId()).orElse(null);
+		Integer latestRevision = latest == null
+				? null
+				: revisionRepository.findById(latest.getRevisionId()).map(Revision::getNumber).orElse(null);
+		return ServiceResponse.from(service, ServiceConditions.of(service, latest, latestRevision));
 	}
 
 	private Service findService(UUID serviceId) {

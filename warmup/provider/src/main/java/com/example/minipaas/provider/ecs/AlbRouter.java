@@ -27,6 +27,7 @@ import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyRuleRe
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyTargetGroupAttributesRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyTargetGroupRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.PriorityInUseException;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.ResourceInUseException;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ProtocolEnum;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.Rule;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.RuleCondition;
@@ -76,10 +77,12 @@ class AlbRouter {
 	}
 
 	/**
-	 * Removes the listener rule, then the target group. The target group cannot be deleted while
-	 * the ECS service still uses it; AWS then rejects the call and the teardown is retried.
+	 * Removes the listener rule, then the target group.
+	 *
+	 * @return false while AWS still considers the target group in use, for example until the ECS
+	 *         service is fully gone; the caller tries again later
 	 */
-	void delete(ServiceSpec spec) {
+	boolean delete(ServiceSpec spec) {
 		ProviderOperation operation = ProviderOperation.DELETE_SERVICE;
 		Optional<Rule> rule = findRule(host(spec));
 		if (rule.isPresent()) {
@@ -89,10 +92,15 @@ class AlbRouter {
 		Optional<TargetGroup> targetGroup = findTargetGroup(targetGroupName(spec));
 		if (targetGroup.isPresent()) {
 			requireOwnedBy(spec, targetGroup.get().targetGroupArn(), operation, "Target group " + targetGroupName(spec));
-			elb.deleteTargetGroup(DeleteTargetGroupRequest.builder()
-					.targetGroupArn(targetGroup.get().targetGroupArn())
-					.build());
+			try {
+				elb.deleteTargetGroup(DeleteTargetGroupRequest.builder()
+						.targetGroupArn(targetGroup.get().targetGroupArn())
+						.build());
+			} catch (ResourceInUseException stillInUse) {
+				return false;
+			}
 		}
+		return true;
 	}
 
 	private String ensureTargetGroup(ServiceSpec spec, ProviderOperation operation) {

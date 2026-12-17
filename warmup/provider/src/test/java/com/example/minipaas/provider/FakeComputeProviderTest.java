@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.example.minipaas.domain.Revision;
 import com.example.minipaas.domain.Service;
+import com.example.minipaas.provider.ObservedState.Rollout;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,13 +15,14 @@ class FakeComputeProviderTest {
 
 	private static final UUID TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
 	private FakeComputeProvider provider;
+	private Service service;
 	private ServiceSpec spec;
 	private Revision revision;
 
 	@BeforeEach
 	void setUp() {
 		provider = new FakeComputeProvider();
-		Service service = new Service(TENANT_ID, "demo", 2);
+		service = new Service(TENANT_ID, "demo", 2);
 		revision = new Revision(service, 1, "nginx:1.27", 256, 512, 8080, "/", Map.of());
 		spec = new ServiceSpec(service.getId(), TENANT_ID, service.getName(), revision.getPort(),
 				revision.getHealthCheckPath());
@@ -38,23 +40,64 @@ class FakeComputeProviderTest {
 	}
 
 	@Test
-	void observesHealthyServiceAfterEnsuringIt() {
+	void observesCompletedRolloutAfterEnsuringIt() {
 		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, revision);
 		RoutingRef routing = provider.ensureRouting(spec);
 
 		provider.ensureService(spec, taskDefinition, routing, 2);
 
-		ObservedState observed = provider.observe(spec);
-		assertThat(observed.deploymentComplete()).isTrue();
+		ObservedState observed = provider.observe(spec, taskDefinition);
+		assertThat(observed.rollout()).isEqualTo(Rollout.COMPLETED);
 		assertThat(observed.runningReplicas()).isEqualTo(2);
 	}
 
 	@Test
 	void reportsAbsentServiceBeforeProvisioning() {
-		ObservedState observed = provider.observe(spec);
+		ObservedState observed = provider.observe(spec, provider.ensureTaskDefinition(spec, revision));
 
 		assertThat(observed.exists()).isFalse();
-		assertThat(observed.deploymentComplete()).isFalse();
+		assertThat(observed.rollout()).isEqualTo(Rollout.ABSENT);
+	}
+
+	@Test
+	void rolloutTakesTheConfiguredNumberOfObservations() {
+		provider.setRolloutObserves(2);
+		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, revision);
+		provider.ensureService(spec, taskDefinition, provider.ensureRouting(spec), 1);
+
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.IN_PROGRESS);
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.IN_PROGRESS);
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.COMPLETED);
+	}
+
+	@Test
+	void failedRolloutRollsBackToTheLastCompletedTaskDefinition() {
+		TaskDefinitionRef good = provider.ensureTaskDefinition(spec, revision);
+		RoutingRef routing = provider.ensureRouting(spec);
+		provider.ensureService(spec, good, routing, 1);
+		provider.observe(spec, good);
+		Revision broken = new Revision(service, 2, "nginx:does-not-exist", 256, 512, 8080, "/", Map.of());
+		TaskDefinitionRef bad = provider.ensureTaskDefinition(spec, broken);
+
+		provider.failNextRollout("tasks failed to start");
+		provider.ensureService(spec, bad, routing, 1);
+
+		ObservedState observed = provider.observe(spec, bad);
+		assertThat(observed.rollout()).isEqualTo(Rollout.FAILED);
+		assertThat(observed.message()).isEqualTo("tasks failed to start");
+		assertThat(observed.taskDefinition()).isEqualTo(good);
+		assertThat(provider.observe(spec, good).rollout()).isEqualTo(Rollout.COMPLETED);
+
+		provider.forgetFailedRollouts();
+		assertThat(provider.observe(spec, bad).rollout()).isEqualTo(Rollout.OTHER_REVISION);
+	}
+
+	@Test
+	void findsTaskDefinitionsOfEarlierRevisions() {
+		TaskDefinitionRef first = provider.ensureTaskDefinition(spec, revision);
+		provider.ensureTaskDefinition(spec, new Revision(service, 2, "nginx:1.28", 256, 512, 8080, "/", Map.of()));
+
+		assertThat(provider.ensureTaskDefinition(spec, revision)).isEqualTo(first);
 	}
 
 	@Test
@@ -63,9 +106,24 @@ class FakeComputeProviderTest {
 		RoutingRef routing = provider.ensureRouting(spec);
 		provider.ensureService(spec, taskDefinition, routing, 1);
 
-		provider.deleteService(spec);
+		assertThat(provider.deleteService(spec)).isTrue();
 
-		assertThat(provider.observe(spec).exists()).isFalse();
+		assertThat(provider.observe(spec, taskDefinition).exists()).isFalse();
+		assertThat(provider.hasRouting(spec.serviceId())).isFalse();
+	}
+
+	@Test
+	void teardownTakesTheConfiguredNumberOfCalls() {
+		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, revision);
+		RoutingRef routing = provider.ensureRouting(spec);
+		provider.ensureService(spec, taskDefinition, routing, 1);
+		provider.setDeletionSteps(1);
+
+		assertThat(provider.deleteService(spec)).isFalse();
+		assertThat(provider.observe(spec, taskDefinition).exists()).isFalse();
+		assertThat(provider.hasRouting(spec.serviceId())).isTrue();
+		assertThat(provider.deleteService(spec)).isTrue();
+		assertThat(provider.hasRouting(spec.serviceId())).isFalse();
 	}
 
 	@Test
@@ -78,27 +136,29 @@ class FakeComputeProviderTest {
 				.isInstanceOf(ProviderFailure.class);
 
 		provider.ensureService(spec, taskDefinition, routing, 1);
-		assertThat(provider.observe(spec).deploymentComplete()).isTrue();
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.COMPLETED);
 	}
 
 	@Test
 	void injectsPersistentFailureUntilCleared() {
 		provider.failAlways(ProviderOperation.OBSERVE);
 
-		assertThatThrownBy(() -> provider.observe(spec))
+		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, revision);
+		assertThatThrownBy(() -> provider.observe(spec, taskDefinition))
 				.isInstanceOf(ProviderFailure.class);
 
 		provider.clearFailures();
-		assertThat(provider.observe(spec).exists()).isFalse();
+		assertThat(provider.observe(spec, taskDefinition).exists()).isFalse();
 	}
 
 	@Test
 	void runsInterceptorOnceBeforeTheOperation() {
 		java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
 		provider.interceptNext(ProviderOperation.OBSERVE, runs::incrementAndGet);
+		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, revision);
 
-		provider.observe(spec);
-		provider.observe(spec);
+		provider.observe(spec, taskDefinition);
+		provider.observe(spec, taskDefinition);
 
 		assertThat(runs.get()).isEqualTo(1);
 	}
@@ -109,7 +169,7 @@ class FakeComputeProviderTest {
 		provider.interceptNext(ProviderOperation.OBSERVE, runs::incrementAndGet);
 
 		provider.clearFailures();
-		provider.observe(spec);
+		provider.observe(spec, provider.ensureTaskDefinition(spec, revision));
 
 		assertThat(runs.get()).isZero();
 	}

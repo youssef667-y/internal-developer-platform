@@ -10,6 +10,7 @@ import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.domain.ServiceStatus;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.ObservedState;
+import com.example.minipaas.provider.ObservedState.Rollout;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
@@ -23,7 +24,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Limit;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -38,9 +38,16 @@ import org.springframework.transaction.support.TransactionTemplate;
  *       reconcilers skip the service, and the lease of a crashed reconciler simply expires.</li>
  *   <li><b>Work</b> (no transaction): idempotent provider calls.</li>
  *   <li><b>Record</b> (short transaction): release the lease only if the token still matches,
- *       then write the outcome. A reconciler whose lease was taken over discards its result.
- *       After a failure the lease is replaced by an exponential backoff.</li>
+ *       then write the outcome. A reconciler whose lease was taken over discards its result.</li>
  * </ol>
+ *
+ * <p>The service's latest deployment decides what the work is (see {@link Mode}). A rollout is
+ * pushed to the provider once, then only watched: a deployment that failed, for example because
+ * the ECS circuit breaker rolled it back, is never pushed again. The previous revision keeps
+ * serving, and a newer deploy is the way forward.
+ *
+ * <p>Provider errors are retried with exponential backoff. Waiting for a rollout or a teardown
+ * is not an error: the service is simply looked at again a few seconds later.
  */
 @org.springframework.stereotype.Service
 public class ReconcilerEngine {
@@ -49,10 +56,27 @@ public class ReconcilerEngine {
 
 	private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
 	private static final Backoff BACKOFF = new Backoff(Duration.ofSeconds(5), Duration.ofMinutes(5));
+	static final Duration CHECK_AGAIN_AFTER = Duration.ofSeconds(10);
 	private static final int MAX_SERVICES_PER_PASS = 100;
 	private static final int MAX_RECORD_ATTEMPTS = 3;
-	private static final List<DeploymentStatus> ACTIVE_DEPLOYMENT_STATUSES =
-			List.of(DeploymentStatus.PENDING, DeploymentStatus.FAILED, DeploymentStatus.IN_PROGRESS);
+
+	/**
+	 * What one reconcile does, chosen from the service's latest deployment.
+	 */
+	enum Mode {
+		/** The latest deployment is PENDING: push its revision, then watch it. */
+		DEPLOY,
+		/** The latest deployment is IN_PROGRESS: watch the rollout without pushing again. */
+		WATCH,
+		/** The latest deployment SUCCEEDED: make sure its revision still runs (drift correction). */
+		RESYNC,
+		/** The latest deployment FAILED: keep the last successful revision running. */
+		KEEP_PREVIOUS,
+		/** The latest deployment FAILED and none ever succeeded: only observe. */
+		OBSERVE_ONLY,
+		/** The service is DELETING: tear it down. */
+		TEARDOWN
+	}
 
 	private final ServiceRepository serviceRepository;
 	private final RevisionRepository revisionRepository;
@@ -88,8 +112,8 @@ public class ReconcilerEngine {
 	}
 
 	/**
-	 * Reconciles services whose desired state changed. Each service is attempted at most once,
-	 * so a service that keeps failing cannot stall the pass.
+	 * Reconciles services whose desired state changed or whose rollout is under way. Each service
+	 * is attempted at most once, so a service that keeps failing cannot stall the pass.
 	 *
 	 * @return the number of services reconciled
 	 */
@@ -99,17 +123,18 @@ public class ReconcilerEngine {
 	}
 
 	/**
-	 * Periodic full resync: reconciles every live service, which also corrects drift.
+	 * Full resync: reconciles every live service, which also corrects drift.
+	 *
+	 * @return the number of services reconciled
 	 */
-	@Scheduled(cron = "${reconciler.schedule.cron:0 * * * * *}", zone = "${reconciler.schedule.zone:UTC}")
-	public void reconcileScheduled() {
-		reconcileEach(serviceRepository.findIdsDueForResync(clock.instant(), Limit.of(MAX_SERVICES_PER_PASS)));
+	public int resyncAll() {
+		return reconcileEach(serviceRepository.findIdsDueForResync(clock.instant(), Limit.of(MAX_SERVICES_PER_PASS)));
 	}
 
 	/**
 	 * Reconciles one service if its lease can be taken.
 	 *
-	 * @return false when the service is deleted, leased by another reconciler, or backing off
+	 * @return false when the service is deleted, leased by another reconciler, or waiting
 	 */
 	public boolean reconcile(UUID serviceId) {
 		UUID leaseToken = transactions.execute(status -> claim(serviceId));
@@ -118,16 +143,16 @@ public class ReconcilerEngine {
 		}
 
 		Work work = null;
-		RoutingRef routing = null;
+		Outcome outcome = null;
 		RuntimeException failure = null;
 		try {
 			work = transactions.execute(status -> prepare(serviceId));
-			routing = converge(work);
+			outcome = converge(work);
 		} catch (RuntimeException exception) {
 			failure = exception;
 		}
 
-		recordWithRetry(serviceId, leaseToken, work, routing, failure);
+		recordWithRetry(serviceId, leaseToken, work, outcome, failure);
 		return true;
 	}
 
@@ -156,37 +181,63 @@ public class ReconcilerEngine {
 	private Work prepare(UUID serviceId) {
 		Service service = serviceRepository.findById(serviceId)
 				.orElseThrow(() -> new IllegalStateException("Claimed service no longer exists"));
-		Revision revision = desiredRevision(service);
-		ServiceSpec spec = toSpec(service, revision);
 		if (service.getStatus() == ServiceStatus.DELETING) {
-			return new Work(service.getGeneration(), true, spec, revision, service.getReplicas(), null);
+			Revision revision = revision(service, service.getDesiredRevisionId());
+			return new Work(Mode.TEARDOWN, service.getGeneration(), toSpec(service, revision), revision,
+					service.getReplicas(), null);
 		}
 
-		Deployment deployment = activeDeployment(service, revision);
-		if (deployment != null) {
-			deployment.start();
+		Deployment latest = deploymentRepository.findFirstByServiceIdOrderByCreatedAtDesc(serviceId).orElse(null);
+		if (latest == null) {
+			// Services created before deployments were tracked.
+			Revision revision = revision(service, service.getDesiredRevisionId());
+			return new Work(Mode.RESYNC, service.getGeneration(), toSpec(service, revision), revision,
+					service.getReplicas(), null);
 		}
-		return new Work(service.getGeneration(), false, spec, revision, service.getReplicas(),
-				deployment == null ? null : deployment.getId());
+
+		Mode mode;
+		UUID revisionId = latest.getRevisionId();
+		switch (latest.getStatus()) {
+			case PENDING -> mode = Mode.DEPLOY;
+			case IN_PROGRESS -> mode = Mode.WATCH;
+			case SUCCEEDED -> mode = Mode.RESYNC;
+			default -> {
+				Deployment lastGood = deploymentRepository
+						.findFirstByServiceIdAndStatusOrderByCreatedAtDesc(serviceId, DeploymentStatus.SUCCEEDED)
+						.orElse(null);
+				mode = lastGood == null ? Mode.OBSERVE_ONLY : Mode.KEEP_PREVIOUS;
+				revisionId = lastGood == null ? revisionId : lastGood.getRevisionId();
+			}
+		}
+		Revision revision = revision(service, revisionId);
+		return new Work(mode, service.getGeneration(), toSpec(service, revision), revision, service.getReplicas(),
+				latest.getId());
 	}
 
-	/**
-	 * @return the service's routing, or null for a teardown
-	 */
-	private RoutingRef converge(Work work) {
-		if (work.teardown()) {
-			computeProvider.deleteService(work.spec());
-			return null;
+	private Outcome converge(Work work) {
+		if (work.mode() == Mode.TEARDOWN) {
+			return new Outcome(null, null, computeProvider.deleteService(work.spec()));
 		}
 
 		TaskDefinitionRef taskDefinition = computeProvider.ensureTaskDefinition(work.spec(), work.revision());
 		RoutingRef routing = computeProvider.ensureRouting(work.spec());
-		computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
-		ObservedState observed = computeProvider.observe(work.spec());
-		if (!observed.deploymentComplete()) {
-			throw new IllegalStateException("Provider did not report a healthy deployment");
+		ObservedState observed;
+		switch (work.mode()) {
+			case WATCH -> {
+				observed = computeProvider.observe(work.spec(), taskDefinition);
+				if (!observed.exists()) {
+					// Deleted by hand mid-rollout: put it back.
+					computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
+					observed = computeProvider.observe(work.spec(), taskDefinition);
+				}
+			}
+			case OBSERVE_ONLY -> observed = computeProvider.observe(work.spec(), taskDefinition);
+			default -> {
+				computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
+				observed = computeProvider.observe(work.spec(), taskDefinition);
+			}
 		}
-		return routing;
+		return new Outcome(observed, routing, false);
 	}
 
 	/**
@@ -194,11 +245,11 @@ public class ReconcilerEngine {
 	 * re-reads the service, so the API's newer desired state is kept.
 	 */
 	private void recordWithRetry(
-			UUID serviceId, UUID leaseToken, Work work, RoutingRef routing, RuntimeException failure) {
+			UUID serviceId, UUID leaseToken, Work work, Outcome outcome, RuntimeException failure) {
 		for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
 			try {
 				transactions.executeWithoutResult(status -> {
-					record(serviceId, leaseToken, work, routing, failure);
+					record(serviceId, leaseToken, work, outcome, failure);
 					// Flush inside the callback so a version conflict surfaces here, translated.
 					serviceRepository.flush();
 				});
@@ -211,65 +262,153 @@ public class ReconcilerEngine {
 				serviceId);
 	}
 
-	private void record(UUID serviceId, UUID leaseToken, Work work, RoutingRef routing, RuntimeException failure) {
-		if (!releaseLease(serviceId, leaseToken, failure != null)) {
-			log.warn("Lease on service {} was taken over by another reconciler; discarding this result", serviceId);
+	private void record(UUID serviceId, UUID leaseToken, Work work, Outcome outcome, RuntimeException failure) {
+		if (failure != null) {
+			if (!releaseWithBackoff(serviceId, leaseToken)) {
+				logLostLease(serviceId);
+				return;
+			}
+			recordFailure(serviceId, work, failure);
+			return;
+		}
+
+		boolean released = checkAgain(work, outcome)
+				? serviceRepository.releaseLeaseUntil(serviceId, leaseToken, clock.instant().plus(CHECK_AGAIN_AFTER)) == 1
+				: serviceRepository.releaseLease(serviceId, leaseToken) == 1;
+		if (!released) {
+			logLostLease(serviceId);
 			return;
 		}
 
 		Service service = serviceRepository.findById(serviceId)
 				.orElseThrow(() -> new IllegalStateException("Reconciled service no longer exists"));
-		Deployment deployment = work == null || work.deploymentId() == null
+		Deployment deployment = work.deploymentId() == null
 				? null
-				: deploymentRepository.findById(work.deploymentId()).orElse(null);
+				: deploymentRepository.findById(work.deploymentId()).filter(Deployment::isActive).orElse(null);
+		apply(service, deployment, work, outcome);
+	}
 
-		if (failure == null) {
-			if (work.teardown()) {
+	/**
+	 * Whether AWS is still working on the service (a rollout or a teardown), so that it should be
+	 * looked at again shortly instead of at the next resync.
+	 */
+	static boolean checkAgain(Work work, Outcome outcome) {
+		if (work.mode() == Mode.TEARDOWN) {
+			return !outcome.teardownComplete();
+		}
+		Rollout rollout = outcome.observed().rollout();
+		return switch (work.mode()) {
+			case DEPLOY, RESYNC -> rollout == Rollout.IN_PROGRESS || rollout == Rollout.ABSENT
+					|| rollout == Rollout.OTHER_REVISION;
+			case WATCH -> rollout == Rollout.IN_PROGRESS || rollout == Rollout.ABSENT;
+			default -> false;
+		};
+	}
+
+	/**
+	 * Applies a successful reconcile to the service and its deployment.
+	 */
+	private void apply(Service service, Deployment deployment, Work work, Outcome outcome) {
+		if (work.mode() == Mode.TEARDOWN) {
+			if (outcome.teardownComplete()) {
 				service.markDeleted();
-			} else {
-				service.markObserved(work.generation());
-				service.recordUrl(routing.url());
-				if (deployment != null) {
-					deployment.succeed();
-				}
+				log.info("Service {} deleted", service.getId());
 			}
 			return;
 		}
 
-		String error = errorMessage(failure);
-		log.warn("Reconciling service {} failed: {}", serviceId, error);
-		service.markDegraded();
-		if (deployment != null) {
-			deployment.fail(error);
+		ObservedState observed = outcome.observed();
+		service.recordRunningReplicas(observed.runningReplicas());
+		Rollout rollout = observed.rollout();
+		switch (work.mode()) {
+			case DEPLOY, WATCH -> {
+				if (rollout == Rollout.COMPLETED) {
+					succeed(service, deployment, work, outcome);
+				} else if (rollout == Rollout.FAILED
+						|| (rollout == Rollout.OTHER_REVISION && work.mode() == Mode.WATCH)) {
+					// OTHER_REVISION while watching: ECS replaced our rollout, i.e. rolled it back.
+					String error = rollout == Rollout.FAILED
+							? "Rollout failed: " + describe(observed.message())
+							: "Rollout was rolled back: " + describe(observed.message());
+					fail(service, deployment, work, error);
+				} else {
+					if (deployment != null) {
+						deployment.start();
+					}
+					service.markDeploying();
+				}
+			}
+			case RESYNC -> {
+				if (rollout == Rollout.COMPLETED) {
+					service.markObserved(work.generation());
+					service.recordUrl(outcome.routing().url());
+				} else if (rollout == Rollout.FAILED) {
+					service.markDegraded("Restoring revision " + work.revision().getNumber() + " failed: "
+							+ describe(observed.message()));
+				} else {
+					// Drift correction started a rollout, for example after the service was deleted by hand.
+					service.markDeploying();
+				}
+			}
+			case KEEP_PREVIOUS -> {
+				if (rollout == Rollout.COMPLETED) {
+					service.recordUrl(outcome.routing().url());
+				}
+			}
+			default -> {
+				// OBSERVE_ONLY: nothing to change.
+			}
 		}
 	}
 
-	private boolean releaseLease(UUID serviceId, UUID leaseToken, boolean failed) {
-		if (!failed) {
-			return serviceRepository.releaseLease(serviceId, leaseToken) == 1;
+	private void succeed(Service service, Deployment deployment, Work work, Outcome outcome) {
+		if (deployment != null) {
+			deployment.succeed();
+			log.info("Deployment {} of service {} succeeded (revision {})",
+					deployment.getId(), service.getId(), work.revision().getNumber());
 		}
+		service.markObserved(work.generation());
+		service.recordUrl(outcome.routing().url());
+	}
+
+	private void fail(Service service, Deployment deployment, Work work, String error) {
+		if (deployment != null) {
+			deployment.fail(error);
+			log.warn("Deployment {} of service {} failed (revision {}): {}",
+					deployment.getId(), service.getId(), work.revision().getNumber(), error);
+		}
+		service.markDeploymentFailed(work.generation(), error);
+	}
+
+	private void recordFailure(UUID serviceId, Work work, RuntimeException failure) {
+		Service service = serviceRepository.findById(serviceId)
+				.orElseThrow(() -> new IllegalStateException("Reconciled service no longer exists"));
+		String error = errorMessage(failure);
+		log.warn("Reconciling service {} failed: {}", serviceId, error);
+		service.markDegraded(error);
+		if (work != null && work.deploymentId() != null) {
+			// Provider errors are retried, so the deployment stays under way and keeps the error.
+			deploymentRepository.findById(work.deploymentId()).ifPresent(deployment -> deployment.recordError(error));
+		}
+	}
+
+	private boolean releaseWithBackoff(UUID serviceId, UUID leaseToken) {
 		int attempt = serviceRepository.findReconcileAttempts(serviceId) + 1;
 		Instant retryAt = clock.instant().plus(BACKOFF.delayFor(attempt));
 		return serviceRepository.releaseLeaseWithBackoff(serviceId, leaseToken, retryAt) == 1;
 	}
 
-	private Deployment activeDeployment(Service service, Revision revision) {
-		return deploymentRepository
-				.findByServiceIdAndRevisionIdAndStatusInOrderByStartedAtDesc(
-						service.getId(), revision.getId(), ACTIVE_DEPLOYMENT_STATUSES)
-				.stream()
-				.findFirst()
-				.orElse(null);
+	private void logLostLease(UUID serviceId) {
+		log.warn("Lease on service {} was taken over by another reconciler; discarding this result", serviceId);
 	}
 
-	private Revision desiredRevision(Service service) {
-		UUID revisionId = service.getDesiredRevisionId();
+	private Revision revision(Service service, UUID revisionId) {
 		if (revisionId == null) {
 			throw new IllegalStateException("Service has no desired revision");
 		}
 		return revisionRepository.findById(revisionId)
 				.filter(revision -> revision.getService().getId().equals(service.getId()))
-				.orElseThrow(() -> new IllegalStateException("Desired revision was not found"));
+				.orElseThrow(() -> new IllegalStateException("Revision " + revisionId + " was not found"));
 	}
 
 	private ServiceSpec toSpec(Service service, Revision revision) {
@@ -281,6 +420,10 @@ public class ReconcilerEngine {
 				revision.getHealthCheckPath());
 	}
 
+	private static String describe(String message) {
+		return message == null || message.isBlank() ? "no reason given" : message;
+	}
+
 	private String errorMessage(RuntimeException failure) {
 		String message = failure.getMessage();
 		return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
@@ -290,12 +433,19 @@ public class ReconcilerEngine {
 	 * What one reconcile has to do, read in the prepare transaction. {@code generation} is the
 	 * generation being converged; the API may advance the service past it while work runs.
 	 */
-	private record Work(
+	record Work(
+			Mode mode,
 			long generation,
-			boolean teardown,
 			ServiceSpec spec,
 			Revision revision,
 			int replicas,
 			UUID deploymentId) {
+	}
+
+	/**
+	 * What the provider reported: the observed state and routing, or for a teardown whether
+	 * everything is gone.
+	 */
+	record Outcome(ObservedState observed, RoutingRef routing, boolean teardownComplete) {
 	}
 }

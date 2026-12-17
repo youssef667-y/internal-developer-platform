@@ -38,7 +38,10 @@ import software.amazon.awssdk.services.ecs.model.DescribeServicesRequest;
 import software.amazon.awssdk.services.ecs.model.DescribeTaskDefinitionRequest;
 import software.amazon.awssdk.services.ecs.model.DescribeTaskDefinitionResponse;
 import software.amazon.awssdk.services.ecs.model.KeyValuePair;
+import software.amazon.awssdk.services.ecs.model.DeregisterTaskDefinitionRequest;
 import software.amazon.awssdk.services.ecs.model.LaunchType;
+import software.amazon.awssdk.services.ecs.model.ListTaskDefinitionsRequest;
+import software.amazon.awssdk.services.ecs.model.ListTaskDefinitionsResponse;
 import software.amazon.awssdk.services.ecs.model.LoadBalancer;
 import software.amazon.awssdk.services.ecs.model.LogConfiguration;
 import software.amazon.awssdk.services.ecs.model.LogDriver;
@@ -48,10 +51,13 @@ import software.amazon.awssdk.services.ecs.model.PortMapping;
 import software.amazon.awssdk.services.ecs.model.PropagateTags;
 import software.amazon.awssdk.services.ecs.model.RegisterTaskDefinitionRequest;
 import software.amazon.awssdk.services.ecs.model.Service;
+import software.amazon.awssdk.services.ecs.model.ServiceEvent;
 import software.amazon.awssdk.services.ecs.model.ServiceField;
+import software.amazon.awssdk.services.ecs.model.SortOrder;
 import software.amazon.awssdk.services.ecs.model.Tag;
 import software.amazon.awssdk.services.ecs.model.TaskDefinition;
 import software.amazon.awssdk.services.ecs.model.TaskDefinitionField;
+import software.amazon.awssdk.services.ecs.model.TaskDefinitionStatus;
 import software.amazon.awssdk.services.ecs.model.TransportProtocol;
 import software.amazon.awssdk.services.ecs.model.UpdateServiceRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
@@ -78,6 +84,10 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 	private static final String STATUS_ACTIVE = "ACTIVE";
 	private static final String STATUS_DRAINING = "DRAINING";
 	private static final String TASK_DEFINITION_NOT_FOUND = "Unable to describe task definition";
+	private static final String DEPLOYMENT_PRIMARY = "PRIMARY";
+	/** How many recent ECS revisions of a family are searched for a platform revision. */
+	private static final int RECENT_TASK_DEFINITIONS = 20;
+	private static final int MAX_MESSAGE_LENGTH = 500;
 	private static final int HEALTH_CHECK_GRACE_PERIOD_SECONDS = 30;
 
 	private final EcsClient ecs;
@@ -106,14 +116,23 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		ProviderOperation operation = ProviderOperation.ENSURE_TASK_DEFINITION;
 		String family = resourceName(spec);
 		return call(operation, () -> {
-			Optional<DescribeTaskDefinitionResponse> latest = describeLatestTaskDefinition(family);
+			// Registering creates a new ECS revision on every call, so reuse one registered for this
+			// platform revision: usually the latest, or an older one, such as the revision that
+			// keeps serving after a failed deployment.
+			Optional<DescribeTaskDefinitionResponse> latest = describeTaskDefinition(family);
 			if (latest.isPresent()) {
 				Map<String, String> tags = tagMap(latest.get().tags());
-				requireOwnedBy(spec, tags, operation, "Task definition family " + family);
-				// Registering creates a new ECS revision on every call, so reuse the latest one
-				// when it was registered for this platform revision.
-				if (revision.getId().toString().equals(tags.get(TAG_REVISION))) {
+				if (!MANAGED_BY.equals(tags.get(TAG_MANAGED_BY))) {
+					throw new ProviderFailure(operation,
+							"Task definition family " + family + " exists but is not managed by the platform");
+				}
+				if (registeredFor(spec, revision, tags)) {
 					return toRef(latest.get().taskDefinition(), spec);
+				}
+				Optional<TaskDefinitionRef> older = findRegistered(
+						family, spec, revision, latest.get().taskDefinition().taskDefinitionArn());
+				if (older.isPresent()) {
+					return older.get();
 				}
 			}
 			TaskDefinition registered = ecs.registerTaskDefinition(taskDefinitionRequest(family, spec, revision))
@@ -174,7 +193,7 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 	}
 
 	@Override
-	public ObservedState observe(ServiceSpec spec) {
+	public ObservedState observe(ServiceSpec spec, TaskDefinitionRef expected) {
 		ProviderOperation operation = ProviderOperation.OBSERVE;
 		String name = resourceName(spec);
 		return call(operation, () -> {
@@ -185,33 +204,57 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 
 			Service current = existing.get();
 			requireOwnedBy(spec, tagMap(current.tags()), operation, "ECS service " + name);
+			String expectedSuffix = "/" + expected.family() + ":" + expected.revision();
+			TaskDefinitionRef running = parseTaskDefinition(current.taskDefinition(), spec);
+			int desired = current.desiredCount();
+			int runningCount = current.runningCount();
+
+			// With rollback enabled, a tripped circuit breaker leaves the failed deployment in the
+			// list for a while, next to a new primary deployment of the previous task definition.
+			Optional<Deployment> failed = current.deployments().stream()
+					.filter(deployment -> deployment.rolloutState() == DeploymentRolloutState.FAILED)
+					.filter(deployment -> deployment.taskDefinition() != null
+							&& deployment.taskDefinition().endsWith(expectedSuffix))
+					.findFirst();
+			if (failed.isPresent()) {
+				return new ObservedState(spec.serviceId(), ObservedState.Rollout.FAILED,
+						truncate(failed.get().rolloutStateReason()), desired, runningCount, running);
+			}
+			if (current.taskDefinition() == null || !current.taskDefinition().endsWith(expectedSuffix)) {
+				// Either nobody deployed the expected task definition yet, or ECS rolled it back
+				// and the failed deployment is gone; the service events still say why.
+				String message = latestFailureEvent(current)
+						.orElse("ECS service runs " + (running == null ? "no task definition" : running.family() + ":" + running.revision()));
+				return new ObservedState(spec.serviceId(), ObservedState.Rollout.OTHER_REVISION,
+						truncate(message), desired, runningCount, running);
+			}
+
 			Deployment primary = current.deployments().stream()
-					.filter(deployment -> "PRIMARY".equals(deployment.status()))
+					.filter(deployment -> DEPLOYMENT_PRIMARY.equals(deployment.status()))
 					.findFirst()
 					.orElse(null);
-			boolean rolloutCompleted = primary != null && primary.rolloutState() == DeploymentRolloutState.COMPLETED;
-			return new ObservedState(
-					spec.serviceId(),
-					true,
-					rolloutCompleted,
-					current.desiredCount(),
-					current.runningCount(),
-					parseTaskDefinition(current.taskDefinition(), spec),
-					// Routing is ensured, not observed: ECS knows the target group, not the rule.
-					null);
+			if (primary != null && primary.rolloutState() == DeploymentRolloutState.COMPLETED) {
+				return new ObservedState(spec.serviceId(), ObservedState.Rollout.COMPLETED, null,
+						desired, runningCount, running);
+			}
+			return new ObservedState(spec.serviceId(), ObservedState.Rollout.IN_PROGRESS,
+					primary == null ? null : truncate(primary.rolloutStateReason()), desired, runningCount, running);
 		});
 	}
 
 	/**
-	 * Deletes the ECS service (stopping its tasks), then its listener rule and target group. While
-	 * the service drains, AWS refuses to delete the target group; the call fails and the reconciler
-	 * retries it.
+	 * Tears the service down in reverse order of creation, one step per call while AWS works:
+	 * <ol>
+	 *   <li>delete the ECS service, which stops its tasks, and wait while it drains;</li>
+	 *   <li>delete the listener rule and the target group (refused while still in use);</li>
+	 *   <li>deregister the service's task definitions.</li>
+	 * </ol>
 	 */
 	@Override
-	public void deleteService(ServiceSpec spec) {
+	public boolean deleteService(ServiceSpec spec) {
 		ProviderOperation operation = ProviderOperation.DELETE_SERVICE;
 		String name = resourceName(spec);
-		run(operation, () -> {
+		return call(operation, () -> {
 			Optional<Service> existing = describeService(name);
 			if (existing.isPresent() && STATUS_ACTIVE.equals(existing.get().status())) {
 				requireOwnedBy(spec, tagMap(existing.get().tags()), operation, "ECS service " + name);
@@ -220,8 +263,16 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 						.service(name)
 						.force(true)
 						.build());
+				return false;
 			}
-			router.delete(spec);
+			if (existing.isPresent() && STATUS_DRAINING.equals(existing.get().status())) {
+				return false;
+			}
+			if (!router.delete(spec)) {
+				return false;
+			}
+			deregisterTaskDefinitions(resourceName(spec), spec);
+			return true;
 		});
 	}
 
@@ -235,7 +286,87 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		return "paas-" + spec.tenantId().toString().substring(0, 8) + "-" + spec.name();
 	}
 
-	private Optional<DescribeTaskDefinitionResponse> describeLatestTaskDefinition(String family) {
+	/**
+	 * Searches the family's recent ACTIVE revisions, newest first, for one registered for
+	 * {@code revision}.
+	 */
+	private Optional<TaskDefinitionRef> findRegistered(
+			String family, ServiceSpec spec, Revision revision, String alreadyChecked) {
+		List<String> arns = ecs.listTaskDefinitions(ListTaskDefinitionsRequest.builder()
+						.familyPrefix(family)
+						.status(TaskDefinitionStatus.ACTIVE)
+						.sort(SortOrder.DESC)
+						.maxResults(RECENT_TASK_DEFINITIONS)
+						.build())
+				.taskDefinitionArns();
+		for (String arn : arns) {
+			if (arn.equals(alreadyChecked) || !arn.contains("/" + family + ":")) {
+				continue;
+			}
+			Optional<DescribeTaskDefinitionResponse> described = describeTaskDefinition(arn);
+			if (described.isPresent() && registeredFor(spec, revision, tagMap(described.get().tags()))) {
+				return Optional.of(toRef(described.get().taskDefinition(), spec));
+			}
+		}
+		return Optional.empty();
+	}
+
+	private static boolean registeredFor(ServiceSpec spec, Revision revision, Map<String, String> tags) {
+		return MANAGED_BY.equals(tags.get(TAG_MANAGED_BY))
+				&& spec.serviceId().toString().equals(tags.get(TAG_SERVICE))
+				&& revision.getId().toString().equals(tags.get(TAG_REVISION));
+	}
+
+	/**
+	 * Deregisters the family's ACTIVE revisions that belong to this service. Revisions tagged for
+	 * another service, such as an earlier service with the same name, are left alone.
+	 */
+	private void deregisterTaskDefinitions(String family, ServiceSpec spec) {
+		String nextToken = null;
+		List<String> owned = new ArrayList<>();
+		do {
+			ListTaskDefinitionsResponse page = ecs.listTaskDefinitions(ListTaskDefinitionsRequest.builder()
+					.familyPrefix(family)
+					.status(TaskDefinitionStatus.ACTIVE)
+					.nextToken(nextToken)
+					.build());
+			for (String arn : page.taskDefinitionArns()) {
+				if (!arn.contains("/" + family + ":")) {
+					continue;
+				}
+				Optional<DescribeTaskDefinitionResponse> described = describeTaskDefinition(arn);
+				Map<String, String> tags = described.map(response -> tagMap(response.tags())).orElse(Map.of());
+				if (MANAGED_BY.equals(tags.get(TAG_MANAGED_BY))
+						&& spec.serviceId().toString().equals(tags.get(TAG_SERVICE))) {
+					owned.add(arn);
+				}
+			}
+			nextToken = page.nextToken();
+		} while (nextToken != null);
+		for (String arn : owned) {
+			ecs.deregisterTaskDefinition(DeregisterTaskDefinitionRequest.builder().taskDefinition(arn).build());
+		}
+	}
+
+	private static Optional<String> latestFailureEvent(Service service) {
+		// Events are newest first.
+		return service.events().stream()
+				.map(ServiceEvent::message)
+				.filter(message -> message != null && message.contains("deployment failed"))
+				.findFirst();
+	}
+
+	private static String truncate(String message) {
+		if (message == null || message.length() <= MAX_MESSAGE_LENGTH) {
+			return message;
+		}
+		return message.substring(0, MAX_MESSAGE_LENGTH);
+	}
+
+	/**
+	 * Describes the family's latest ACTIVE revision, or the given {@code family:revision} or ARN.
+	 */
+	private Optional<DescribeTaskDefinitionResponse> describeTaskDefinition(String family) {
 		try {
 			return Optional.of(ecs.describeTaskDefinition(DescribeTaskDefinitionRequest.builder()
 					.taskDefinition(family)

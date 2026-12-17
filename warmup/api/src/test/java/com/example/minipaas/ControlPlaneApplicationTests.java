@@ -11,13 +11,15 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Import;
 import org.springframework.boot.test.context.SpringBootTest.WebEnvironment;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "reconciler.schedule.cron=-")
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "reconciler.scheduling.enabled=false")
+@Import(TestcontainersConfiguration.class)
 class ControlPlaneApplicationTests {
 
 	@LocalServerPort
@@ -92,8 +94,10 @@ class ControlPlaneApplicationTests {
 		assertThat(response.getBody()).contains("\"status\":\"PENDING\"");
 		assertThat(jdbcTemplate.queryForObject(
 				"select generation from services where id = ?", Long.class, serviceId)).isEqualTo(2);
-		assertThat(jdbcTemplate.queryForObject(
-				"select count(*) from deployments where service_id = ?", Integer.class, serviceId)).isEqualTo(1);
+		// The service's first deployment, from its creation, is superseded by this one.
+		assertThat(jdbcTemplate.queryForList(
+				"select status from deployments where service_id = ? order by created_at", String.class, serviceId))
+				.containsExactly("FAILED", "PENDING");
 	}
 
 	@Test
@@ -112,7 +116,9 @@ class ControlPlaneApplicationTests {
 				String.class);
 
 		assertThat(response.getStatusCode().value()).isEqualTo(200);
-		assertThat(response.getBody()).contains("\"totalElements\":1");
+		assertThat(response.getBody()).contains("\"totalElements\":2");
+		assertThat(response.getBody()).as("newest first")
+				.containsSubsequence("\"status\":\"PENDING\"", "\"status\":\"FAILED\"");
 	}
 
 	@Test

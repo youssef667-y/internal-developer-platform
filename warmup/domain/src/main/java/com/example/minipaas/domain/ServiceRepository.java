@@ -16,12 +16,13 @@ public interface ServiceRepository extends JpaRepository<Service, UUID> {
 	Page<Service> findByTenantId(UUID tenantId, Pageable pageable);
 
 	/**
-	 * Services whose desired state changed since the last successful reconcile and that are
-	 * neither leased nor backing off.
+	 * Services whose desired state changed since the last successful reconcile, or whose rollout
+	 * is under way, and that are neither leased nor backing off.
 	 */
 	@Query("""
 			select s.id from Service s
-			where s.observedGeneration < s.generation
+			where (s.observedGeneration < s.generation
+			       or s.status = com.example.minipaas.domain.ServiceStatus.DEPLOYING)
 			  and s.status <> com.example.minipaas.domain.ServiceStatus.DELETED
 			  and (s.lockedUntil is null or s.lockedUntil <= :now)
 			order by s.updatedAt
@@ -90,6 +91,22 @@ public interface ServiceRepository extends JpaRepository<Service, UUID> {
 			@Param("id") UUID id,
 			@Param("leaseToken") UUID leaseToken,
 			@Param("retryAt") Instant retryAt);
+
+	/**
+	 * Releases the lease of a service whose rollout is still under way and looks at it again at
+	 * {@code checkAt}. Waiting is not a failure, so the attempt counter is reset. Returns 0 if
+	 * the lease token no longer matches.
+	 */
+	@Modifying
+	@Query(value = """
+			update services
+			set locked_until = :checkAt, lease_token = null, reconcile_attempts = 0
+			where id = :id and lease_token = :leaseToken
+			""", nativeQuery = true)
+	int releaseLeaseUntil(
+			@Param("id") UUID id,
+			@Param("leaseToken") UUID leaseToken,
+			@Param("checkAt") Instant checkAt);
 
 	@Query(value = "select reconcile_attempts from services where id = :id", nativeQuery = true)
 	int findReconcileAttempts(@Param("id") UUID id);

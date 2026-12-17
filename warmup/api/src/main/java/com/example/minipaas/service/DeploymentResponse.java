@@ -11,7 +11,8 @@ public record DeploymentResponse(
 		String status,
 		Instant startedAt,
 		Instant finishedAt,
-		String error) {
+		String error,
+		Instant createdAt) {
 
 	public static DeploymentResponse from(Deployment deployment) {
 		return new DeploymentResponse(
@@ -21,6 +22,7 @@ public record DeploymentResponse(
 				deployment.getStatus().name(),
 				deployment.getStartedAt(),
 				deployment.getFinishedAt(),
-				deployment.getError());
+				deployment.getError(),
+				deployment.getCreatedAt());
 	}
 }

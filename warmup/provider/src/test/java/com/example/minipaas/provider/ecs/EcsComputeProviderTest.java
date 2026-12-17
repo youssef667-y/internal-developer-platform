@@ -46,6 +46,17 @@ import software.amazon.awssdk.services.ecs.model.Service;
 import software.amazon.awssdk.services.ecs.model.Tag;
 import software.amazon.awssdk.services.ecs.model.TaskDefinition;
 import software.amazon.awssdk.services.ecs.model.UpdateServiceRequest;
+import software.amazon.awssdk.services.ecs.model.DeregisterTaskDefinitionRequest;
+import software.amazon.awssdk.services.ecs.model.ListTaskDefinitionsRequest;
+import software.amazon.awssdk.services.ecs.model.ListTaskDefinitionsResponse;
+import software.amazon.awssdk.services.ecs.model.ServiceEvent;
+import com.example.minipaas.provider.ObservedState.Rollout;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTagsRequest;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTagsResponse;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTargetGroupsResponse;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.ResourceInUseException;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.TagDescription;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.TargetGroup;
 import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.DeleteRuleRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.DeleteTargetGroupRequest;
@@ -87,6 +98,8 @@ class EcsComputeProviderTest {
 		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(DescribeRulesResponse.builder().build());
 		when(elb.describeTargetGroups(any(DescribeTargetGroupsRequest.class)))
 				.thenThrow(TargetGroupNotFoundException.builder().message("not found").build());
+		when(ecs.listTaskDefinitions(any(ListTaskDefinitionsRequest.class)))
+				.thenReturn(ListTaskDefinitionsResponse.builder().build());
 		provider = new EcsComputeProvider(ecs, elb, SETTINGS);
 		com.example.minipaas.domain.Service service = new com.example.minipaas.domain.Service(TENANT_ID, "demo", 1);
 		revision = new Revision(service, 1, "nginx:1.27", 256, 512, 8080, "/",
@@ -155,9 +168,40 @@ class EcsComputeProviderTest {
 	}
 
 	@Test
-	void refusesTaskDefinitionFamilyOwnedByAnotherService() {
+	void reusesAnOlderTaskDefinitionRegisteredForTheRevision() {
+		// After a failed deployment the latest ECS revision is the broken one; the revision that
+		// keeps serving is older and must be found, not registered again.
+		when(ecs.describeTaskDefinition(any(DescribeTaskDefinitionRequest.class))).thenAnswer(invocation -> {
+			String requested = invocation.<DescribeTaskDefinitionRequest>getArgument(0).taskDefinition();
+			return requested.equals(FAMILY)
+					? latestTaskDefinition(3, UUID.randomUUID().toString(), spec.serviceId())
+					: latestTaskDefinition(2, revision.getId().toString(), spec.serviceId());
+		});
+		when(ecs.listTaskDefinitions(any(ListTaskDefinitionsRequest.class))).thenReturn(ListTaskDefinitionsResponse
+				.builder()
+				.taskDefinitionArns(TASK_DEFINITION_ARN_PREFIX + 3, TASK_DEFINITION_ARN_PREFIX + 2)
+				.build());
+
+		assertThat(provider.ensureTaskDefinition(spec, revision).revision()).isEqualTo("2");
+		verify(ecs, never()).registerTaskDefinition(any(RegisterTaskDefinitionRequest.class));
+	}
+
+	@Test
+	void registersOwnRevisionInAFamilyLeftByAnEarlierServiceWithTheSameName() {
 		when(ecs.describeTaskDefinition(any(DescribeTaskDefinitionRequest.class)))
 				.thenReturn(latestTaskDefinition(1, revision.getId().toString(), UUID.randomUUID()));
+		when(ecs.registerTaskDefinition(any(RegisterTaskDefinitionRequest.class))).thenReturn(registered(2));
+
+		assertThat(provider.ensureTaskDefinition(spec, revision).revision()).isEqualTo("2");
+	}
+
+	@Test
+	void refusesTaskDefinitionFamilyNotManagedByThePlatform() {
+		when(ecs.describeTaskDefinition(any(DescribeTaskDefinitionRequest.class)))
+				.thenReturn(DescribeTaskDefinitionResponse.builder()
+						.taskDefinition(TaskDefinition.builder().family(FAMILY).revision(1).build())
+						.tags(tag("team", "someone-else"))
+						.build());
 
 		assertThatThrownBy(() -> provider.ensureTaskDefinition(spec, revision))
 				.isInstanceOf(ProviderFailure.class)
@@ -259,42 +303,145 @@ class EcsComputeProviderTest {
 	void observesMissingServiceAsAbsent() {
 		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(missingService());
 
-		assertThat(provider.observe(spec).exists()).isFalse();
+		assertThat(provider.observe(spec, taskDefinition(7)).rollout()).isEqualTo(Rollout.ABSENT);
 	}
 
 	@Test
-	void observesCompletedRolloutAsComplete() {
+	void observesCompletedRolloutOfTheExpectedTaskDefinition() {
 		when(ecs.describeServices(any(DescribeServicesRequest.class)))
 				.thenReturn(existing(ecsService("ACTIVE", 7, 2, 2, DeploymentRolloutState.COMPLETED, spec.serviceId())));
 
-		ObservedState observed = provider.observe(spec);
+		ObservedState observed = provider.observe(spec, taskDefinition(7));
 
-		assertThat(observed.deploymentComplete()).isTrue();
+		assertThat(observed.rollout()).isEqualTo(Rollout.COMPLETED);
+		assertThat(observed.runningReplicas()).isEqualTo(2);
 		assertThat(observed.taskDefinition()).isEqualTo(new TaskDefinitionRef(FAMILY, "7", spec.serviceId()));
 	}
 
 	@Test
-	void observesRolloutInProgressAsIncomplete() {
+	void observesRolloutInProgress() {
 		when(ecs.describeServices(any(DescribeServicesRequest.class)))
 				.thenReturn(existing(ecsService("ACTIVE", 7, 1, 0, DeploymentRolloutState.IN_PROGRESS, spec.serviceId())));
 
-		ObservedState observed = provider.observe(spec);
-
-		assertThat(observed.exists()).isTrue();
-		assertThat(observed.deploymentComplete()).isFalse();
+		assertThat(provider.observe(spec, taskDefinition(7)).rollout()).isEqualTo(Rollout.IN_PROGRESS);
 	}
 
 	@Test
-	void deletesActiveServiceWithForce() {
+	void observesCircuitBreakerFailureWhileEcsRollsBack() {
+		Service rollingBack = ecsService("ACTIVE", 7, 1, 1, null, spec.serviceId()).toBuilder()
+				.deployments(
+						Deployment.builder().status("PRIMARY").taskDefinition(TASK_DEFINITION_ARN_PREFIX + 7)
+								.rolloutState(DeploymentRolloutState.IN_PROGRESS).build(),
+						Deployment.builder().status("ACTIVE").taskDefinition(TASK_DEFINITION_ARN_PREFIX + 8)
+								.rolloutState(DeploymentRolloutState.FAILED)
+								.rolloutStateReason("ECS deployment circuit breaker: tasks failed to start.").build())
+				.build();
+		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(existing(rollingBack));
+
+		ObservedState failed = provider.observe(spec, taskDefinition(8));
+		assertThat(failed.rollout()).isEqualTo(Rollout.FAILED);
+		assertThat(failed.message()).contains("circuit breaker");
+		assertThat(failed.taskDefinition().revision()).isEqualTo("7");
+
+		assertThat(provider.observe(spec, taskDefinition(7)).rollout())
+				.as("the rollback itself").isEqualTo(Rollout.IN_PROGRESS);
+	}
+
+	@Test
+	void reportsAnotherTaskDefinitionWithTheFailureEvent() {
+		Service rolledBack = ecsService("ACTIVE", 7, 1, 1, DeploymentRolloutState.COMPLETED, spec.serviceId())
+				.toBuilder()
+				.events(
+						ServiceEvent.builder().message("(service x) has reached a steady state.").build(),
+						ServiceEvent.builder().message("(service x) (deployment ecs-svc/1) deployment failed: tasks failed to start.").build())
+				.build();
+		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(existing(rolledBack));
+
+		ObservedState observed = provider.observe(spec, taskDefinition(8));
+
+		assertThat(observed.rollout()).isEqualTo(Rollout.OTHER_REVISION);
+		assertThat(observed.message()).contains("deployment failed: tasks failed to start");
+	}
+
+	@Test
+	void teardownFirstDeletesTheEcsServiceWithForce() {
 		when(ecs.describeServices(any(DescribeServicesRequest.class)))
 				.thenReturn(existing(ecsService("ACTIVE", 1, 1, 1, DeploymentRolloutState.COMPLETED, spec.serviceId())));
 
-		provider.deleteService(spec);
+		assertThat(provider.deleteService(spec)).as("still draining").isFalse();
 
 		ArgumentCaptor<DeleteServiceRequest> request = ArgumentCaptor.forClass(DeleteServiceRequest.class);
 		verify(ecs).deleteService(request.capture());
 		assertThat(request.getValue().service()).isEqualTo(FAMILY);
 		assertThat(request.getValue().force()).isTrue();
+		verify(elb, never()).deleteTargetGroup(any(DeleteTargetGroupRequest.class));
+	}
+
+	@Test
+	void teardownWaitsWhileTheServiceDrains() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class)))
+				.thenReturn(existing(ecsService("DRAINING", 1, 0, 1, null, spec.serviceId())));
+
+		assertThat(provider.deleteService(spec)).isFalse();
+
+		verify(ecs, never()).deleteService(any(DeleteServiceRequest.class));
+		verify(elb, never()).deleteRule(any(DeleteRuleRequest.class));
+	}
+
+	@Test
+	void teardownWaitsWhileTheTargetGroupIsInUse() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class)))
+				.thenReturn(existing(ecsService("INACTIVE", 1, 0, 0, null, spec.serviceId())));
+		ownedTargetGroup();
+		when(elb.deleteTargetGroup(any(DeleteTargetGroupRequest.class)))
+				.thenThrow(ResourceInUseException.builder().message("in use").build());
+
+		assertThat(provider.deleteService(spec)).isFalse();
+
+		verify(ecs, never()).deregisterTaskDefinition(any(DeregisterTaskDefinitionRequest.class));
+	}
+
+	@Test
+	void teardownRemovesRoutingThenDeregistersOwnTaskDefinitions() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class)))
+				.thenReturn(existing(ecsService("INACTIVE", 2, 0, 0, null, spec.serviceId())));
+		ownedTargetGroup();
+		when(ecs.listTaskDefinitions(any(ListTaskDefinitionsRequest.class))).thenReturn(ListTaskDefinitionsResponse
+				.builder()
+				.taskDefinitionArns(TASK_DEFINITION_ARN_PREFIX + 2, TASK_DEFINITION_ARN_PREFIX + 1)
+				.build());
+		when(ecs.describeTaskDefinition(any(DescribeTaskDefinitionRequest.class))).thenAnswer(invocation -> {
+			String requested = invocation.<DescribeTaskDefinitionRequest>getArgument(0).taskDefinition();
+			// Revision 1 belongs to an earlier service with the same name.
+			return requested.endsWith(":2")
+					? latestTaskDefinition(2, revision.getId().toString(), spec.serviceId())
+					: latestTaskDefinition(1, UUID.randomUUID().toString(), UUID.randomUUID());
+		});
+
+		assertThat(provider.deleteService(spec)).isTrue();
+
+		verify(elb).deleteTargetGroup(any(DeleteTargetGroupRequest.class));
+		verify(ecs).deregisterTaskDefinition(DeregisterTaskDefinitionRequest.builder()
+				.taskDefinition(TASK_DEFINITION_ARN_PREFIX + 2).build());
+		verify(ecs, never()).deregisterTaskDefinition(DeregisterTaskDefinitionRequest.builder()
+				.taskDefinition(TASK_DEFINITION_ARN_PREFIX + 1).build());
+	}
+
+	private void ownedTargetGroup() {
+		org.mockito.Mockito.reset(elb);
+		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(DescribeRulesResponse.builder().build());
+		when(elb.describeTargetGroups(any(DescribeTargetGroupsRequest.class))).thenReturn(DescribeTargetGroupsResponse
+				.builder()
+				.targetGroups(TargetGroup.builder().targetGroupArn(TARGET_GROUP_ARN).build())
+				.build());
+		when(elb.describeTags(any(DescribeTagsRequest.class))).thenReturn(DescribeTagsResponse.builder()
+				.tagDescriptions(TagDescription.builder().tags(
+						software.amazon.awssdk.services.elasticloadbalancingv2.model.Tag.builder()
+								.key("managed-by").value("paas").build(),
+						software.amazon.awssdk.services.elasticloadbalancingv2.model.Tag.builder()
+								.key("service").value(spec.serviceId().toString()).build())
+						.build())
+				.build());
 	}
 
 	@Test
@@ -364,7 +511,7 @@ class EcsComputeProviderTest {
 						.build())
 				.build());
 
-		assertThatThrownBy(() -> provider.observe(spec))
+		assertThatThrownBy(() -> provider.observe(spec, taskDefinition(1)))
 				.isInstanceOf(ProviderFailure.class)
 				.hasMessage("OBSERVE failed: ThrottlingException: Rate exceeded");
 	}
@@ -409,7 +556,11 @@ class EcsComputeProviderTest {
 				.runningCount(running)
 				.tags(ownerTags(owner));
 		if (rollout != null) {
-			builder.deployments(Deployment.builder().status("PRIMARY").rolloutState(rollout).build());
+			builder.deployments(Deployment.builder()
+					.status("PRIMARY")
+					.taskDefinition(TASK_DEFINITION_ARN_PREFIX + ecsRevision)
+					.rolloutState(rollout)
+					.build());
 		}
 		return builder.build();
 	}

@@ -6,28 +6,32 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
+/**
+ * In-memory provider for local runs and tests. It models what matters to the reconciler about
+ * ECS: rollouts that take time, a circuit breaker that rolls a failed rollout back to the last
+ * completed task definition, services deleted behind the platform's back, and teardowns that
+ * need several calls. By default every rollout and teardown completes at once.
+ */
 public class FakeComputeProvider implements ComputeProvider {
 
-	private final Map<UUID, TaskDefinitionRef> taskDefinitions = new HashMap<>();
+	private final Map<UUID, Map<String, TaskDefinitionRef>> taskDefinitions = new HashMap<>();
 	private final Map<UUID, RoutingRef> routings = new HashMap<>();
-	private final Map<UUID, ObservedState> services = new HashMap<>();
+	private final Map<UUID, FakeService> services = new HashMap<>();
+	private final Map<UUID, Integer> deletionCalls = new HashMap<>();
 	private final Map<ProviderOperation, Integer> failuresRemaining = new EnumMap<>(ProviderOperation.class);
 	private final Map<ProviderOperation, Runnable> interceptors = new EnumMap<>(ProviderOperation.class);
+	private int rolloutObserves;
+	private String nextRolloutFailure;
+	private int deletionSteps;
 
 	@Override
 	public synchronized TaskDefinitionRef ensureTaskDefinition(ServiceSpec spec, Revision revision) {
 		runInterceptor(ProviderOperation.ENSURE_TASK_DEFINITION);
 		failIfConfigured(ProviderOperation.ENSURE_TASK_DEFINITION);
-		TaskDefinitionRef existing = taskDefinitions.get(spec.serviceId());
-		if (existing != null && existing.revision().equals(revision.getId().toString())) {
-			return existing;
-		}
-		TaskDefinitionRef created = new TaskDefinitionRef(
-				"mini-paas-" + spec.serviceId(),
-				revision.getId().toString(),
-				spec.serviceId());
-		taskDefinitions.put(spec.serviceId(), created);
-		return created;
+		return taskDefinitions
+				.computeIfAbsent(spec.serviceId(), serviceId -> new HashMap<>())
+				.computeIfAbsent(revision.getId().toString(), revisionId ->
+						new TaskDefinitionRef("mini-paas-" + spec.serviceId(), revisionId, spec.serviceId()));
 	}
 
 	@Override
@@ -56,24 +60,144 @@ public class FakeComputeProvider implements ComputeProvider {
 				|| !spec.serviceId().equals(routing.serviceId())) {
 			throw new IllegalArgumentException("provider references must belong to the service");
 		}
-		services.put(spec.serviceId(), new ObservedState(
-				spec.serviceId(), true, true, replicas, replicas, taskDefinition, routing));
+
+		FakeService service = services.computeIfAbsent(spec.serviceId(), serviceId -> new FakeService());
+		service.replicas = replicas;
+		if (taskDefinition.equals(service.current)) {
+			return;
+		}
+
+		service.rollouts++;
+		service.failed = null;
+		service.failureReason = null;
+		if (nextRolloutFailure != null) {
+			// Like the ECS circuit breaker with rollback: back to the last completed task definition.
+			service.failed = taskDefinition;
+			service.failureReason = nextRolloutFailure;
+			nextRolloutFailure = null;
+			service.current = service.lastCompleted != null ? service.lastCompleted : taskDefinition;
+			service.observesUntilComplete = 0;
+			return;
+		}
+		service.current = taskDefinition;
+		service.observesUntilComplete = rolloutObserves;
 	}
 
 	@Override
-	public synchronized ObservedState observe(ServiceSpec spec) {
+	public synchronized ObservedState observe(ServiceSpec spec, TaskDefinitionRef expected) {
 		runInterceptor(ProviderOperation.OBSERVE);
 		failIfConfigured(ProviderOperation.OBSERVE);
-		return services.getOrDefault(spec.serviceId(), ObservedState.absent(spec.serviceId()));
+		FakeService service = services.get(spec.serviceId());
+		if (service == null) {
+			return ObservedState.absent(spec.serviceId());
+		}
+		if (expected.equals(service.failed)) {
+			return new ObservedState(spec.serviceId(), ObservedState.Rollout.FAILED, service.failureReason,
+					service.replicas, service.failed.equals(service.current) ? 0 : service.replicas, service.current);
+		}
+		if (!expected.equals(service.current)) {
+			return new ObservedState(spec.serviceId(), ObservedState.Rollout.OTHER_REVISION,
+					"service runs " + service.current.revision(), service.replicas, service.replicas, service.current);
+		}
+		if (service.observesUntilComplete > 0) {
+			service.observesUntilComplete--;
+			return new ObservedState(spec.serviceId(), ObservedState.Rollout.IN_PROGRESS, "rollout in progress",
+					service.replicas, 0, service.current);
+		}
+		service.lastCompleted = service.current;
+		return new ObservedState(spec.serviceId(), ObservedState.Rollout.COMPLETED, null,
+				service.replicas, service.replicas, service.current);
 	}
 
 	@Override
-	public synchronized void deleteService(ServiceSpec spec) {
+	public synchronized boolean deleteService(ServiceSpec spec) {
 		runInterceptor(ProviderOperation.DELETE_SERVICE);
 		failIfConfigured(ProviderOperation.DELETE_SERVICE);
+		// The service stops at once; what is left needs the configured number of further calls.
 		services.remove(spec.serviceId());
+		int calls = deletionCalls.merge(spec.serviceId(), 1, Integer::sum);
+		if (calls <= deletionSteps) {
+			return false;
+		}
+		deletionCalls.remove(spec.serviceId());
 		taskDefinitions.remove(spec.serviceId());
 		routings.remove(spec.serviceId());
+		return true;
+	}
+
+	/**
+	 * Makes every following rollout report {@code IN_PROGRESS} for {@code observes} observations
+	 * before it completes.
+	 */
+	public synchronized void setRolloutObserves(int observes) {
+		this.rolloutObserves = observes;
+	}
+
+	/**
+	 * Makes the next rollout fail, as if the circuit breaker tripped, and roll back to the last
+	 * completed task definition.
+	 */
+	public synchronized void failNextRollout(String reason) {
+		this.nextRolloutFailure = reason;
+	}
+
+	/**
+	 * Fails the rollout under way, as if the circuit breaker tripped after the reconciler pushed
+	 * it, and rolls back to the last completed task definition.
+	 */
+	public synchronized void rollBack(UUID serviceId, String reason) {
+		FakeService service = services.get(serviceId);
+		if (service == null || service.lastCompleted == null) {
+			throw new IllegalStateException("nothing to roll back to");
+		}
+		service.failed = service.current;
+		service.failureReason = reason;
+		service.current = service.lastCompleted;
+		service.observesUntilComplete = 0;
+	}
+
+	/**
+	 * Forgets failed rollouts, as ECS does once the failed deployment has drained.
+	 */
+	public synchronized void forgetFailedRollouts() {
+		services.values().forEach(service -> {
+			service.failed = null;
+			service.failureReason = null;
+		});
+	}
+
+	/**
+	 * Deletes the service behind the platform's back, keeping its task definitions and routing.
+	 */
+	public synchronized void deleteExternally(UUID serviceId) {
+		services.remove(serviceId);
+	}
+
+	/**
+	 * Makes each teardown return false this many times before it completes.
+	 */
+	public synchronized void setDeletionSteps(int steps) {
+		this.deletionSteps = steps;
+	}
+
+	/**
+	 * How many rollouts {@link #ensureService} started for the service.
+	 */
+	public synchronized int rollouts(UUID serviceId) {
+		FakeService service = services.get(serviceId);
+		return service == null ? 0 : service.rollouts;
+	}
+
+	/**
+	 * The revision id of the task definition the service runs, or null if it does not exist.
+	 */
+	public synchronized String runningRevision(UUID serviceId) {
+		FakeService service = services.get(serviceId);
+		return service == null ? null : service.current.revision();
+	}
+
+	public synchronized boolean hasRouting(UUID serviceId) {
+		return routings.containsKey(serviceId);
 	}
 
 	public synchronized void failNext(ProviderOperation operation) {
@@ -93,11 +217,16 @@ public class FakeComputeProvider implements ComputeProvider {
 	}
 
 	/**
-	 * Clears injected failures and pending interceptors.
+	 * Clears injected failures, pending interceptors and simulation settings. Existing services
+	 * are kept.
 	 */
 	public synchronized void clearFailures() {
 		failuresRemaining.clear();
 		interceptors.clear();
+		rolloutObserves = 0;
+		nextRolloutFailure = null;
+		deletionSteps = 0;
+		deletionCalls.clear();
 	}
 
 	private void runInterceptor(ProviderOperation operation) {
@@ -118,5 +247,15 @@ public class FakeComputeProvider implements ComputeProvider {
 		if (remaining != 0) {
 			throw new ProviderFailure(operation);
 		}
+	}
+
+	private static final class FakeService {
+		private TaskDefinitionRef current;
+		private TaskDefinitionRef lastCompleted;
+		private TaskDefinitionRef failed;
+		private String failureReason;
+		private int replicas;
+		private int observesUntilComplete;
+		private int rollouts;
 	}
 }

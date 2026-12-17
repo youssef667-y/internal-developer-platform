@@ -2,6 +2,7 @@ package com.example.minipaas.service;
 
 import com.example.minipaas.domain.Service;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 public record ServiceResponse(
@@ -15,10 +16,12 @@ public record ServiceResponse(
 		long generation,
 		long observedGeneration,
 		String url,
+		Integer runningReplicas,
+		List<ConditionResponse> conditions,
 		Instant createdAt,
 		Instant updatedAt) {
 
-	public static ServiceResponse from(Service service) {
+	public static ServiceResponse from(Service service, List<ConditionResponse> conditions) {
 		return new ServiceResponse(
 				service.getId(),
 				service.getTenantId(),
@@ -30,6 +33,8 @@ public record ServiceResponse(
 				service.getGeneration(),
 				service.getObservedGeneration(),
 				service.getUrl(),
+				service.getRunningReplicas(),
+				conditions,
 				service.getCreatedAt(),
 				service.getUpdatedAt());
 	}

@@ -8,6 +8,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.UUID;
 
 @Entity
@@ -62,6 +63,12 @@ public class Service {
 
 	@Column(name = "url")
 	private String url;
+
+	@Column(name = "last_error")
+	private String lastError;
+
+	@Column(name = "running_replicas")
+	private Integer runningReplicas;
 
 	@Column(name = "created_at", nullable = false)
 	private Instant createdAt;
@@ -128,29 +135,76 @@ public class Service {
 		}
 		long observed = Math.max(observedGeneration, reconciledGeneration);
 		ServiceStatus next = observed >= generation ? ServiceStatus.RUNNING : status;
-		if (observed != observedGeneration || next != status) {
+		String error = next == ServiceStatus.RUNNING ? null : lastError;
+		if (observed != observedGeneration || next != status || !Objects.equals(error, lastError)) {
 			this.observedGeneration = observed;
 			this.status = next;
+			this.lastError = error;
 			this.updatedAt = Instant.now();
 		}
+	}
+
+	/**
+	 * Records that a rollout is under way.
+	 */
+	public void markDeploying() {
+		if (isDeletingOrDeleted() || status == ServiceStatus.DEPLOYING) {
+			return;
+		}
+		this.status = ServiceStatus.DEPLOYING;
+		this.updatedAt = Instant.now();
+	}
+
+	/**
+	 * Records that the deployment of {@code reconciledGeneration} failed for good. The generation
+	 * counts as observed, so the reconciler stops retrying it; the previous revision keeps
+	 * serving, if there is one.
+	 */
+	public void markDeploymentFailed(long reconciledGeneration, String error) {
+		if (isDeletingOrDeleted()) {
+			return;
+		}
+		this.observedGeneration = Math.max(observedGeneration, reconciledGeneration);
+		this.status = ServiceStatus.DEGRADED;
+		this.lastError = error;
+		this.updatedAt = Instant.now();
 	}
 
 	/**
 	 * Records a failed reconcile. A service being torn down stays {@code DELETING} so that the
 	 * teardown is retried instead of the service being redeployed.
 	 */
-	public void markDegraded() {
-		if (isDeletingOrDeleted() || status == ServiceStatus.DEGRADED) {
+	public void markDegraded(String error) {
+		if (isDeletingOrDeleted()) {
+			if (!Objects.equals(lastError, error)) {
+				this.lastError = error;
+			}
+			return;
+		}
+		if (status == ServiceStatus.DEGRADED && Objects.equals(lastError, error)) {
 			return;
 		}
 		this.status = ServiceStatus.DEGRADED;
+		this.lastError = error;
 		this.updatedAt = Instant.now();
+	}
+
+	/**
+	 * Records the number of running tasks last observed. Not a desired-state change, so
+	 * {@code updatedAt} is left alone.
+	 */
+	public void recordRunningReplicas(int running) {
+		if (runningReplicas == null || runningReplicas != running) {
+			this.runningReplicas = running;
+		}
 	}
 
 	public void markDeleted() {
 		this.observedGeneration = this.generation;
 		this.status = ServiceStatus.DELETED;
 		this.url = null;
+		this.lastError = null;
+		this.runningReplicas = 0;
 		this.updatedAt = Instant.now();
 	}
 
@@ -158,7 +212,7 @@ public class Service {
 	 * Records where the service is reachable, as reported by the provider's routing.
 	 */
 	public void recordUrl(String url) {
-		if (isDeletingOrDeleted() || java.util.Objects.equals(this.url, url)) {
+		if (isDeletingOrDeleted() || Objects.equals(this.url, url)) {
 			return;
 		}
 		this.url = url;
@@ -177,6 +231,8 @@ public class Service {
 	public Instant getLockedUntil() { return lockedUntil; }
 	public Long getVersion() { return version; }
 	public String getUrl() { return url; }
+	public String getLastError() { return lastError; }
+	public Integer getRunningReplicas() { return runningReplicas; }
 	public Instant getCreatedAt() { return createdAt; }
 	public Instant getUpdatedAt() { return updatedAt; }
 }

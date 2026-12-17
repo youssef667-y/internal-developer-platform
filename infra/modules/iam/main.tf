@@ -71,6 +71,8 @@ data "aws_iam_policy_document" "control_plane" {
       "ecs:ListTasks",
       "ecs:ListTagsForResource",
       "ecs:RegisterTaskDefinition",
+      "ecs:ListTaskDefinitions",
+      "ecs:DeregisterTaskDefinition",
       "ecs:CreateService",
       "ecs:UpdateService",
       "ecs:DeleteService",
