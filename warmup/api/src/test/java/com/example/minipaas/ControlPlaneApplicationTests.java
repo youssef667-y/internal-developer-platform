@@ -132,6 +132,40 @@ class ControlPlaneApplicationTests {
 	}
 
 	@Test
+	void deployToDeletingServiceReturnsConflict() throws Exception {
+		UUID serviceId = serviceId(createService("deploy-deleting-" + System.currentTimeMillis()));
+		restTemplate.exchange(
+				"http://localhost:" + port + "/services/" + serviceId, HttpMethod.DELETE, null, String.class);
+
+		ResponseEntity<String> response = restTemplate.postForEntity(
+				"http://localhost:" + port + "/services/" + serviceId + "/deploy",
+				json("""
+						{"image":"nginx:1.28","cpu":256,"memory":512,"port":8080,
+						"healthCheckPath":"/","replicas":1}
+						"""),
+				String.class);
+
+		assertThat(response.getStatusCode().value()).isEqualTo(409);
+		assertThat(response.getBody()).contains("\"code\":\"SERVICE_DELETING\"");
+		assertThat(jdbcTemplate.queryForObject(
+				"select generation from services where id = ?", Long.class, serviceId)).isEqualTo(2L);
+	}
+
+	@Test
+	void serviceOfAnotherTenantIsNotVisible() {
+		UUID otherTenantServiceId = UUID.randomUUID();
+		jdbcTemplate.update("""
+				insert into services (id, tenant_id, name, status, created_at, updated_at)
+				values (?, ?, ?, 'DELETED', now(), now())
+				""", otherTenantServiceId, UUID.randomUUID(), "other-tenant-" + System.currentTimeMillis());
+
+		ResponseEntity<String> response = restTemplate.getForEntity(
+				"http://localhost:" + port + "/services/" + otherTenantServiceId, String.class);
+
+		assertThat(response.getStatusCode().value()).isEqualTo(404);
+	}
+
+	@Test
 	void invalidServiceRequestReturnsBadRequest() {
 		ResponseEntity<String> response = restTemplate.postForEntity(
 				"http://localhost:" + port + "/services",

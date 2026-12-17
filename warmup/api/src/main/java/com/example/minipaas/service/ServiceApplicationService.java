@@ -58,14 +58,15 @@ public class ServiceApplicationService {
 
 	@Transactional(readOnly = true)
 	public ServiceResponse get(UUID id) {
-		return serviceRepository.findById(id)
-				.map(ServiceResponse::from)
-				.orElseThrow(() -> new ServiceNotFoundException(id));
+		return ServiceResponse.from(findService(id));
 	}
 
 	@Transactional
 	public DeploymentResponse deploy(UUID serviceId, DeployServiceRequest request) {
 		Service service = findService(serviceId);
+		if (service.isDeletingOrDeleted()) {
+			throw new ServiceDeletingException(serviceId);
+		}
 		Revision revision;
 
 		if (request.revisionId() != null) {

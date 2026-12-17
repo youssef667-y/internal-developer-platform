@@ -2,6 +2,7 @@ package com.example.minipaas.web;
 
 import com.example.minipaas.service.DuplicateServiceException;
 import com.example.minipaas.service.RevisionNotFoundException;
+import com.example.minipaas.service.ServiceDeletingException;
 import com.example.minipaas.service.ServiceNotFoundException;
 import java.util.stream.Collectors;
 import org.springframework.dao.OptimisticLockingFailureException;
@@ -36,6 +37,12 @@ public class ApiExceptionHandler {
 	ResponseEntity<ApiError> conflict(DuplicateServiceException exception) {
 		return ResponseEntity.status(HttpStatus.CONFLICT)
 				.body(ApiError.of("SERVICE_NAME_EXISTS", exception.getMessage()));
+	}
+
+	@ExceptionHandler(ServiceDeletingException.class)
+	ResponseEntity<ApiError> serviceDeleting(ServiceDeletingException exception) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(ApiError.of("SERVICE_DELETING", exception.getMessage()));
 	}
 
 	@ExceptionHandler(OptimisticLockingFailureException.class)
