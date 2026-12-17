@@ -79,7 +79,7 @@ aws ecs describe-services --cluster $env:PROVIDER_ECS_CLUSTER --services paas-00
   --query "services[0].{status:status,running:runningCount,desired:desiredCount,rollout:deployments[0].rolloutState}"
 ```
 
-Known Phase 1 limitation until Day 7: the reconciler observes ECS once per pass, and a Fargate rollout takes a minute or two. A new deployment is therefore first recorded as `FAILED` with the service `DEGRADED` ("Provider did not report a healthy deployment"), then retried with backoff until the rollout completes, when it becomes `SUCCEEDED` and `RUNNING`.
+A Fargate rollout takes one to three minutes: the service is `DEPLOYING` meanwhile, then `RUNNING`. A broken image takes longer to fail, because ECS retries the image pull for each task until the circuit breaker trips (three failed tasks, about ten minutes); the previous revision keeps serving throughout.
 
 Delete services through the API before running `terraform destroy`.
 
@@ -177,6 +177,27 @@ Each service is reconciled in three steps, so no database transaction is open wh
 
 1. **Claim:** a short transaction takes a 30-second lease (`locked_until` plus a random `lease_token`) and commits it.
 2. **Work:** idempotent provider calls, outside any transaction.
-3. **Record:** a short transaction releases the lease only if the token still matches, then writes the outcome. After a failure the service backs off exponentially (5s doubling to 5 minutes).
+3. **Record:** a short transaction releases the lease only if the token still matches, then writes the outcome.
 
-A full resync runs on `RECONCILER_SCHEDULE_CRON` (every minute by default) and also corrects drift. See `docs/adr/0014-reconciler-leases-backoff-and-fencing.md`.
+Two loops drive it (`ReconcilerScheduler`): every `RECONCILER_PENDING_INTERVAL` (5s) the services whose desired state changed or whose rollout is under way, and every `RECONCILER_RESYNC_INTERVAL` (60s) all services, which also corrects drift. `RECONCILER_SCHEDULING_ENABLED=false` turns both off. Several control plane instances can run at once: each service is leased before it is touched.
+
+The service's latest deployment decides what a reconcile does:
+
+| Latest deployment | Reconciler |
+|---|---|
+| `PENDING` | registers the task definition, ensures routing, pushes it to the ECS service; the deployment becomes `IN_PROGRESS` |
+| `IN_PROGRESS` | only watches the rollout, never pushes again; `SUCCEEDED` when ECS completes it, `FAILED` when the circuit breaker trips or ECS rolls it back |
+| `SUCCEEDED` | resync: recreates or repairs what drifted, for example an ECS service deleted by hand |
+| `FAILED` | keeps the last successful revision running; the broken one is never pushed again. Deploy a fixed revision to move on |
+
+A rollout or teardown that is still under way is looked at again after 10 seconds; that is not a failure. Provider errors (throttling, invalid requests) leave the deployment under way with its `error` set and are retried with exponential backoff (5s doubling to 5 minutes). Deleting a service tears it down in steps (ECS service, wait for the drain, listener rule, target group, task definitions) and only then marks it `DELETED`.
+
+`GET /services/{id}` reports conditions derived from what the reconciler recorded, without calling AWS:
+
+| Condition | True when |
+|---|---|
+| `Progressing` | a deployment, drift repair or teardown is under way |
+| `Available` | tasks were running at the last observation; stays true after a failed deployment while the previous revision serves |
+| `Degraded` | the latest deployment failed, or the reconciler keeps hitting errors; `message` says why |
+
+See `docs/adr/0014-reconciler-leases-backoff-and-fencing.md` and `docs/adr/0015-deployment-tracking.md`.

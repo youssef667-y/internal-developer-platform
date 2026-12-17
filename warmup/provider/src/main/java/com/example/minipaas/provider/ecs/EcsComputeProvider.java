@@ -167,10 +167,13 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 			}
 
 			Service current = existing.get();
-			requireOwnedBy(spec, tagMap(current.tags()), operation, "ECS service " + name);
 			if (STATUS_DRAINING.equals(current.status())) {
-				throw new ProviderFailure(operation, "ECS service " + name + " is still being deleted");
+				// A deleted service (by hand, or an earlier service of the same name) drains for a
+				// few minutes before the name can be used again. Waiting is not an error: observe
+				// reports the service as absent, and the reconciler looks again shortly.
+				return;
 			}
+			requireOwnedBy(spec, tagMap(current.tags()), operation, "ECS service " + name);
 			boolean sameTaskDefinition = current.taskDefinition() != null
 					&& current.taskDefinition().endsWith("/" + taskDefinitionId);
 			boolean sameLoadBalancers = loadBalancerKeys(current.loadBalancers()).equals(loadBalancerKeys(loadBalancers));

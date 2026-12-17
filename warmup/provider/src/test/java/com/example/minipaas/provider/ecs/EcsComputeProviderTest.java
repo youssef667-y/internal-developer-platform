@@ -278,14 +278,16 @@ class EcsComputeProviderTest {
 	}
 
 	@Test
-	void failsWhileServiceIsDraining() {
+	void waitsWhileAServiceOfTheSameNameDrains() {
+		// For example one deleted by hand, or an earlier service with the same name.
 		when(ecs.describeServices(any(DescribeServicesRequest.class)))
-				.thenReturn(existing(ecsService("DRAINING", 1, 0, 1, null, spec.serviceId())));
+				.thenReturn(existing(ecsService("DRAINING", 1, 0, 1, null, UUID.randomUUID())));
 
-		assertThatThrownBy(() -> provider.ensureService(spec, taskDefinition(1), RoutingRef.unrouted(spec.serviceId()), 1))
-				.isInstanceOf(ProviderFailure.class)
-				.hasMessageContaining("still being deleted");
+		provider.ensureService(spec, taskDefinition(1), RoutingRef.unrouted(spec.serviceId()), 1);
+
 		verify(ecs, never()).createService(any(CreateServiceRequest.class));
+		verify(ecs, never()).updateService(any(UpdateServiceRequest.class));
+		assertThat(provider.observe(spec, taskDefinition(1)).rollout()).isEqualTo(Rollout.ABSENT);
 	}
 
 	@Test
