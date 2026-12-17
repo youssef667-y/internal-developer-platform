@@ -4,6 +4,7 @@ import com.example.minipaas.service.DuplicateServiceException;
 import com.example.minipaas.service.RevisionNotFoundException;
 import com.example.minipaas.service.ServiceNotFoundException;
 import java.util.stream.Collectors;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -35,6 +36,13 @@ public class ApiExceptionHandler {
 	ResponseEntity<ApiError> conflict(DuplicateServiceException exception) {
 		return ResponseEntity.status(HttpStatus.CONFLICT)
 				.body(ApiError.of("SERVICE_NAME_EXISTS", exception.getMessage()));
+	}
+
+	@ExceptionHandler(OptimisticLockingFailureException.class)
+	ResponseEntity<ApiError> concurrentModification(OptimisticLockingFailureException exception) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(ApiError.of("CONCURRENT_MODIFICATION",
+						"The service was modified by another request; retry the request"));
 	}
 
 	@ExceptionHandler(MethodArgumentNotValidException.class)

@@ -10,7 +10,6 @@ import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.domain.ServiceStatus;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.ObservedState;
-import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
@@ -19,17 +18,39 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.data.domain.Limit;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Claims one stale service at a time and converges its desired state through a provider.
+ * Converges services toward their desired state through a {@link ComputeProvider}.
+ *
+ * <p>Each service is reconciled in three steps, so that no database transaction stays open
+ * while the provider talks to AWS:
+ * <ol>
+ *   <li><b>Claim</b> (short transaction): take a lease by writing {@code locked_until} and a
+ *       random {@code lease_token}. The lease is committed before any work starts, so other
+ *       reconcilers skip the service, and the lease of a crashed reconciler simply expires.</li>
+ *   <li><b>Work</b> (no transaction): idempotent provider calls.</li>
+ *   <li><b>Record</b> (short transaction): release the lease only if the token still matches,
+ *       then write the outcome. A reconciler whose lease was taken over discards its result.
+ *       After a failure the lease is replaced by an exponential backoff.</li>
+ * </ol>
  */
 @org.springframework.stereotype.Service
 public class ReconcilerEngine {
 
+	private static final Logger log = LoggerFactory.getLogger(ReconcilerEngine.class);
+
 	private static final Duration LEASE_DURATION = Duration.ofSeconds(30);
+	private static final Backoff BACKOFF = new Backoff(Duration.ofSeconds(5), Duration.ofMinutes(5));
+	private static final int MAX_SERVICES_PER_PASS = 100;
+	private static final int MAX_RECORD_ATTEMPTS = 3;
 	private static final List<DeploymentStatus> ACTIVE_DEPLOYMENT_STATUSES =
 			List.of(DeploymentStatus.PENDING, DeploymentStatus.FAILED, DeploymentStatus.IN_PROGRESS);
 
@@ -37,6 +58,7 @@ public class ReconcilerEngine {
 	private final RevisionRepository revisionRepository;
 	private final DeploymentRepository deploymentRepository;
 	private final ComputeProvider computeProvider;
+	private final TransactionTemplate transactions;
 	private final Clock clock;
 
 	@Autowired
@@ -44,8 +66,10 @@ public class ReconcilerEngine {
 			ServiceRepository serviceRepository,
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
-			ComputeProvider computeProvider) {
-		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider, Clock.systemUTC());
+			ComputeProvider computeProvider,
+			PlatformTransactionManager transactionManager) {
+		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
+				transactionManager, Clock.systemUTC());
 	}
 
 	ReconcilerEngine(
@@ -53,109 +77,173 @@ public class ReconcilerEngine {
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
+			PlatformTransactionManager transactionManager,
 			Clock clock) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
 		this.computeProvider = computeProvider;
+		this.transactions = new TransactionTemplate(transactionManager);
 		this.clock = clock;
 	}
 
 	/**
-	 * Reconciles one eligible service. A false result means no work was available.
+	 * Reconciles services whose desired state changed. Each service is attempted at most once,
+	 * so a service that keeps failing cannot stall the pass.
+	 *
+	 * @return the number of services reconciled
 	 */
-	@Transactional
-	public boolean reconcileOnce() {
-		return reconcileOnce(false);
-	}
-
-	private boolean reconcileOnce(boolean includeDrift) {
-		Instant now = clock.instant();
-		Instant lockedUntil = now.plus(LEASE_DURATION);
-		if (serviceRepository.claimNext(now, lockedUntil, includeDrift) == 0) {
-			return false;
-		}
-
-		Service service = serviceRepository.findFirstByLockedUntilOrderByUpdatedAtAsc(lockedUntil);
-		if (service == null) {
-			throw new IllegalStateException("A service was claimed but could not be loaded");
-		}
-
-		try {
-			reconcile(service);
-		} catch (ProviderFailure | IllegalArgumentException | IllegalStateException failure) {
-			recordFailure(service, failure);
-		} finally {
-			serviceRepository.releaseLock(service.getId());
-		}
-		return true;
+	public int reconcilePending() {
+		return reconcileEach(serviceRepository.findIdsNeedingReconcile(
+				clock.instant(), Limit.of(MAX_SERVICES_PER_PASS)));
 	}
 
 	/**
-	 * Drains currently eligible work until no service can be claimed.
+	 * Periodic full resync: reconciles every live service, which also corrects drift.
 	 */
-	@Transactional
-	public int reconcileAll() {
+	@Scheduled(cron = "${reconciler.schedule.cron:0 * * * * *}", zone = "${reconciler.schedule.zone:UTC}")
+	public void reconcileScheduled() {
+		reconcileEach(serviceRepository.findIdsDueForResync(clock.instant(), Limit.of(MAX_SERVICES_PER_PASS)));
+	}
+
+	/**
+	 * Reconciles one service if its lease can be taken.
+	 *
+	 * @return false when the service is deleted, leased by another reconciler, or backing off
+	 */
+	public boolean reconcile(UUID serviceId) {
+		UUID leaseToken = transactions.execute(status -> claim(serviceId));
+		if (leaseToken == null) {
+			return false;
+		}
+
+		Work work = null;
+		RuntimeException failure = null;
+		try {
+			work = transactions.execute(status -> prepare(serviceId));
+			converge(work);
+		} catch (RuntimeException exception) {
+			failure = exception;
+		}
+
+		recordWithRetry(serviceId, leaseToken, work, failure);
+		return true;
+	}
+
+	private int reconcileEach(List<UUID> serviceIds) {
 		int reconciled = 0;
-		while (reconcileOnce(false)) {
-			reconciled++;
+		for (UUID serviceId : serviceIds) {
+			try {
+				if (reconcile(serviceId)) {
+					reconciled++;
+				}
+			} catch (RuntimeException exception) {
+				// Only database errors reach this point; provider errors are recorded per service.
+				log.error("Reconciler could not process service {}", serviceId, exception);
+			}
 		}
 		return reconciled;
 	}
 
-	@Scheduled(cron = "${reconciler.schedule.cron:0 * * * * *}", zone = "${reconciler.schedule.zone:UTC}")
-	@Transactional
-	public void reconcileScheduled() {
-		int candidates = (int) Math.min(serviceRepository.countEligible(clock.instant()), Integer.MAX_VALUE);
-		for (int i = 0; i < candidates; i++) {
-			if (!reconcileOnce(true)) {
-				return;
-			}
-		}
+	private UUID claim(UUID serviceId) {
+		Instant now = clock.instant();
+		UUID leaseToken = UUID.randomUUID();
+		int claimed = serviceRepository.claimLease(serviceId, leaseToken, now, now.plus(LEASE_DURATION));
+		return claimed == 1 ? leaseToken : null;
 	}
 
-	private void reconcile(Service service) {
-		if (service.getStatus() == ServiceStatus.DELETING) {
-			Revision revision = desiredRevision(service);
-			computeProvider.deleteService(toSpec(service, revision));
-			service.markDeleted();
-			serviceRepository.save(service);
-			return;
-		}
-
+	private Work prepare(UUID serviceId) {
+		Service service = serviceRepository.findById(serviceId)
+				.orElseThrow(() -> new IllegalStateException("Claimed service no longer exists"));
 		Revision revision = desiredRevision(service);
 		ServiceSpec spec = toSpec(service, revision);
+		if (service.getStatus() == ServiceStatus.DELETING) {
+			return new Work(service.getGeneration(), true, spec, revision, service.getReplicas(), null);
+		}
+
 		Deployment deployment = activeDeployment(service, revision);
 		if (deployment != null) {
 			deployment.start();
-			deploymentRepository.save(deployment);
+		}
+		return new Work(service.getGeneration(), false, spec, revision, service.getReplicas(),
+				deployment == null ? null : deployment.getId());
+	}
+
+	private void converge(Work work) {
+		if (work.teardown()) {
+			computeProvider.deleteService(work.spec());
+			return;
 		}
 
-		TaskDefinitionRef taskDefinition = computeProvider.ensureTaskDefinition(spec, revision);
-		RoutingRef routing = computeProvider.ensureRouting(spec);
-		computeProvider.ensureService(spec, taskDefinition, routing, service.getReplicas());
-		ObservedState observed = computeProvider.observe(spec);
-
+		TaskDefinitionRef taskDefinition = computeProvider.ensureTaskDefinition(work.spec(), work.revision());
+		RoutingRef routing = computeProvider.ensureRouting(work.spec());
+		computeProvider.ensureService(work.spec(), taskDefinition, routing, work.replicas());
+		ObservedState observed = computeProvider.observe(work.spec());
 		if (!observed.deploymentComplete()) {
 			throw new IllegalStateException("Provider did not report a healthy deployment");
 		}
-		if (deployment != null) {
-			deployment.succeed();
-			deploymentRepository.save(deployment);
-		}
-		service.markObserved();
-		serviceRepository.save(service);
 	}
 
-	private void recordFailure(Service service, RuntimeException failure) {
-		Revision revision = desiredRevision(service);
-		Deployment deployment = activeDeployment(service, revision);
-		if (deployment != null) {
-			deployment.fail(errorMessage(failure));
-			deploymentRepository.save(deployment);
+	/**
+	 * Records the outcome. A conflicting API write rolls the attempt back; the next attempt
+	 * re-reads the service, so the API's newer desired state is kept.
+	 */
+	private void recordWithRetry(UUID serviceId, UUID leaseToken, Work work, RuntimeException failure) {
+		for (int attempt = 1; attempt <= MAX_RECORD_ATTEMPTS; attempt++) {
+			try {
+				transactions.executeWithoutResult(status -> {
+					record(serviceId, leaseToken, work, failure);
+					// Flush inside the callback so a version conflict surfaces here, translated.
+					serviceRepository.flush();
+				});
+				return;
+			} catch (OptimisticLockingFailureException conflict) {
+				log.debug("Service {} changed while its result was recorded (attempt {})", serviceId, attempt);
+			}
 		}
+		log.warn("Could not record the reconcile result for service {}; it is retried when the lease expires",
+				serviceId);
+	}
+
+	private void record(UUID serviceId, UUID leaseToken, Work work, RuntimeException failure) {
+		if (!releaseLease(serviceId, leaseToken, failure != null)) {
+			log.warn("Lease on service {} was taken over by another reconciler; discarding this result", serviceId);
+			return;
+		}
+
+		Service service = serviceRepository.findById(serviceId)
+				.orElseThrow(() -> new IllegalStateException("Reconciled service no longer exists"));
+		Deployment deployment = work == null || work.deploymentId() == null
+				? null
+				: deploymentRepository.findById(work.deploymentId()).orElse(null);
+
+		if (failure == null) {
+			if (work.teardown()) {
+				service.markDeleted();
+			} else {
+				service.markObserved(work.generation());
+				if (deployment != null) {
+					deployment.succeed();
+				}
+			}
+			return;
+		}
+
+		String error = errorMessage(failure);
+		log.warn("Reconciling service {} failed: {}", serviceId, error);
 		service.markDegraded();
-		serviceRepository.save(service);
+		if (deployment != null) {
+			deployment.fail(error);
+		}
+	}
+
+	private boolean releaseLease(UUID serviceId, UUID leaseToken, boolean failed) {
+		if (!failed) {
+			return serviceRepository.releaseLease(serviceId, leaseToken) == 1;
+		}
+		int attempt = serviceRepository.findReconcileAttempts(serviceId) + 1;
+		Instant retryAt = clock.instant().plus(BACKOFF.delayFor(attempt));
+		return serviceRepository.releaseLeaseWithBackoff(serviceId, leaseToken, retryAt) == 1;
 	}
 
 	private Deployment activeDeployment(Service service, Revision revision) {
@@ -189,5 +277,18 @@ public class ReconcilerEngine {
 	private String errorMessage(RuntimeException failure) {
 		String message = failure.getMessage();
 		return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
+	}
+
+	/**
+	 * What one reconcile has to do, read in the prepare transaction. {@code generation} is the
+	 * generation being converged; the API may advance the service past it while work runs.
+	 */
+	private record Work(
+			long generation,
+			boolean teardown,
+			ServiceSpec spec,
+			Revision revision,
+			int replicas,
+			UUID deploymentId) {
 	}
 }

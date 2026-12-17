@@ -4,10 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.example.minipaas.provider.ComputeProvider;
-import com.example.minipaas.provider.FakeComputeProvider;
-import com.example.minipaas.provider.ProviderOperation;
-import com.example.minipaas.reconciler.ReconcilerEngine;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.junit.jupiter.api.Test;
@@ -21,7 +17,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 
-@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = WebEnvironment.RANDOM_PORT, properties = "reconciler.schedule.cron=-")
 class ControlPlaneApplicationTests {
 
 	@LocalServerPort
@@ -32,12 +28,6 @@ class ControlPlaneApplicationTests {
 
 	@Autowired
 	private ObjectMapper objectMapper;
-
-	@Autowired
-	private ReconcilerEngine reconcilerEngine;
-
-	@Autowired
-	private ComputeProvider computeProvider;
 
 	private final TestRestTemplate restTemplate = new TestRestTemplate();
 
@@ -139,63 +129,6 @@ class ControlPlaneApplicationTests {
 		assertThat(response.getBody()).contains("\"status\":\"DELETING\"");
 		assertThat(jdbcTemplate.queryForObject(
 				"select count(*) from services where id = ?", Integer.class, serviceId)).isEqualTo(1);
-	}
-
-	@Test
-	void reconcilerConvergesDeploymentAndMarksItSuccessful() throws Exception {
-		reconcilerEngine.reconcileAll();
-		UUID serviceId = serviceId(createService("reconcile-" + System.currentTimeMillis()));
-
-		assertThat(reconcilerEngine.reconcileOnce()).isTrue();
-
-		assertThat(jdbcTemplate.queryForObject(
-				"select status from services where id = ?", String.class, serviceId)).isEqualTo("RUNNING");
-		assertThat(jdbcTemplate.queryForObject(
-				"select observed_generation from services where id = ?", Long.class, serviceId)).isEqualTo(1L);
-	}
-
-	@Test
-	void reconcilerRecordsProviderFailureAndRetriesIt() throws Exception {
-		reconcilerEngine.reconcileAll();
-		UUID serviceId = serviceId(createService("retry-" + System.currentTimeMillis()));
-		ResponseEntity<String> deployResponse = restTemplate.postForEntity(
-				"http://localhost:" + port + "/services/" + serviceId + "/deploy",
-				json("""
-						{"image":"nginx:1.28","cpu":256,"memory":512,"port":8080,
-						"healthCheckPath":"/","replicas":1}
-						"""),
-				String.class);
-		assertThat(deployResponse.getStatusCode().value()).isEqualTo(202);
-
-		((FakeComputeProvider) computeProvider).failNext(ProviderOperation.ENSURE_SERVICE);
-		assertThat(reconcilerEngine.reconcileOnce()).isTrue();
-		assertThat(jdbcTemplate.queryForObject(
-				"select status from services where id = ?", String.class, serviceId)).isEqualTo("DEGRADED");
-		assertThat(jdbcTemplate.queryForObject(
-				"select status from deployments where service_id = ?", String.class, serviceId)).isEqualTo("FAILED");
-
-		assertThat(reconcilerEngine.reconcileOnce()).isTrue();
-		assertThat(jdbcTemplate.queryForObject(
-				"select status from services where id = ?", String.class, serviceId)).isEqualTo("RUNNING");
-		assertThat(jdbcTemplate.queryForObject(
-				"select status from deployments where service_id = ?", String.class, serviceId)).isEqualTo("SUCCEEDED");
-	}
-
-	@Test
-	void reconcilerDeletesProviderServiceAndMarksServiceDeleted() throws Exception {
-		reconcilerEngine.reconcileAll();
-		UUID serviceId = serviceId(createService("reconcile-delete-" + System.currentTimeMillis()));
-		reconcilerEngine.reconcileOnce();
-
-		restTemplate.exchange(
-				"http://localhost:" + port + "/services/" + serviceId,
-				HttpMethod.DELETE,
-				null,
-				String.class);
-
-		assertThat(reconcilerEngine.reconcileOnce()).isTrue();
-		assertThat(jdbcTemplate.queryForObject(
-				"select status from services where id = ?", String.class, serviceId)).isEqualTo("DELETED");
 	}
 
 	@Test

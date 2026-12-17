@@ -93,6 +93,28 @@ class FakeComputeProviderTest {
 	}
 
 	@Test
+	void runsInterceptorOnceBeforeTheOperation() {
+		java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+		provider.interceptNext(ProviderOperation.OBSERVE, runs::incrementAndGet);
+
+		provider.observe(spec);
+		provider.observe(spec);
+
+		assertThat(runs.get()).isEqualTo(1);
+	}
+
+	@Test
+	void clearFailuresAlsoDropsPendingInterceptors() {
+		java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+		provider.interceptNext(ProviderOperation.OBSERVE, runs::incrementAndGet);
+
+		provider.clearFailures();
+		provider.observe(spec);
+
+		assertThat(runs.get()).isZero();
+	}
+
+	@Test
 	void rejectsReferencesBelongingToAnotherService() {
 		Service otherService = new Service(TENANT_ID, "other", 1);
 		Revision otherRevision = new Revision(otherService, 1, "nginx:1.27", 256, 512, 8080, "/", Map.of());

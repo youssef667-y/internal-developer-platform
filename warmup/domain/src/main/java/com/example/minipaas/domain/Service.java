@@ -1,16 +1,13 @@
 package com.example.minipaas.domain;
 
-import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
-import jakarta.persistence.OneToMany;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.UUID;
 
 @Entity
@@ -48,17 +45,26 @@ public class Service {
 	@Column(name = "observed_generation", nullable = false)
 	private long observedGeneration;
 
-	@Column(name = "locked_until")
+	/**
+	 * Lease expiry or retry time. Read-only here: the lease columns are written only by the
+	 * lease queries in {@link ServiceRepository}, so an entity update can never clobber a lease.
+	 */
+	@Column(name = "locked_until", insertable = false, updatable = false)
 	private Instant lockedUntil;
+
+	/**
+	 * Optimistic lock. A wrapper type so that Spring Data treats a service with an assigned id
+	 * but no version as new and persists it instead of merging it.
+	 */
+	@Version
+	@Column(nullable = false)
+	private Long version;
 
 	@Column(name = "created_at", nullable = false)
 	private Instant createdAt;
 
 	@Column(name = "updated_at", nullable = false)
 	private Instant updatedAt;
-
-	@OneToMany(mappedBy = "service", cascade = CascadeType.PERSIST, orphanRemoval = false)
-	private List<Revision> revisions = new ArrayList<>();
 
 	protected Service() {
 	}
@@ -79,10 +85,6 @@ public class Service {
 	public void setDesiredRevision(UUID revisionId) {
 		this.desiredRevisionId = revisionId;
 		this.updatedAt = Instant.now();
-	}
-
-	public void addRevision(Revision revision) {
-		revisions.add(revision);
 	}
 
 	public void requestDeployment(UUID revisionId) {
@@ -108,13 +110,36 @@ public class Service {
 		}
 	}
 
-	public void markObserved() {
-		this.observedGeneration = this.generation;
-		this.status = ServiceStatus.RUNNING;
-		this.updatedAt = Instant.now();
+	public boolean isDeletingOrDeleted() {
+		return status == ServiceStatus.DELETING || status == ServiceStatus.DELETED;
 	}
 
+	/**
+	 * Records that the provider has converged to {@code reconciledGeneration}, the generation the
+	 * reconciler read when it started. If the API requested a newer generation in the meantime,
+	 * the service stays out of date and is reconciled again.
+	 */
+	public void markObserved(long reconciledGeneration) {
+		if (isDeletingOrDeleted()) {
+			return;
+		}
+		long observed = Math.max(observedGeneration, reconciledGeneration);
+		ServiceStatus next = observed >= generation ? ServiceStatus.RUNNING : status;
+		if (observed != observedGeneration || next != status) {
+			this.observedGeneration = observed;
+			this.status = next;
+			this.updatedAt = Instant.now();
+		}
+	}
+
+	/**
+	 * Records a failed reconcile. A service being torn down stays {@code DELETING} so that the
+	 * teardown is retried instead of the service being redeployed.
+	 */
 	public void markDegraded() {
+		if (isDeletingOrDeleted() || status == ServiceStatus.DEGRADED) {
+			return;
+		}
 		this.status = ServiceStatus.DEGRADED;
 		this.updatedAt = Instant.now();
 	}
@@ -134,6 +159,8 @@ public class Service {
 	public int getReplicas() { return replicas; }
 	public long getGeneration() { return generation; }
 	public long getObservedGeneration() { return observedGeneration; }
+	public Instant getLockedUntil() { return lockedUntil; }
+	public Long getVersion() { return version; }
 	public Instant getCreatedAt() { return createdAt; }
 	public Instant getUpdatedAt() { return updatedAt; }
 }

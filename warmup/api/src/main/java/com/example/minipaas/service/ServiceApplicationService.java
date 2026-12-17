@@ -45,7 +45,6 @@ public class ServiceApplicationService {
 				request.port(),
 				request.healthCheckPath(),
 				request.env());
-		service.addRevision(revision);
 		revisionRepository.saveAndFlush(revision);
 		service.setDesiredRevision(revision.getId());
 		serviceRepository.saveAndFlush(service);
@@ -88,7 +87,6 @@ public class ServiceApplicationService {
 					request.healthCheckPath(),
 					request.env());
 			revisionRepository.saveAndFlush(revision);
-			service.addRevision(revision);
 		}
 
 		int replicas = request.replicas() == null ? service.getReplicas() : request.replicas();
