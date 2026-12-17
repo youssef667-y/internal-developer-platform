@@ -41,6 +41,19 @@ class ControlPlaneApplicationTests {
 	}
 
 	@Test
+	void openApiDocumentDescribesTheServiceApi() throws Exception {
+		var response = restTemplate.getForEntity("http://localhost:" + port + "/v3/api-docs", String.class);
+
+		assertThat(response.getStatusCode().value()).isEqualTo(200);
+		JsonNode paths = objectMapper.readTree(response.getBody()).get("paths");
+		assertThat(paths.has("/services/{id}/rollback")).isTrue();
+		assertThat(paths.has("/services/{id}/revisions")).isTrue();
+		assertThat(paths.get("/services/{id}/deploy").get("post").get("summary").asText()).startsWith("Deploy");
+		assertThat(restTemplate.getForEntity("http://localhost:" + port + "/swagger-ui/index.html", String.class)
+				.getStatusCode().value()).isEqualTo(200);
+	}
+
+	@Test
 	void flywayCreatesControlPlaneTables() {
 		Integer services = jdbcTemplate.queryForObject(
 				"select count(*) from information_schema.tables where table_schema = 'public' and table_name = 'services'",

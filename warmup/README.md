@@ -93,6 +93,8 @@ Flyway applies migrations from `api/src/main/resources/db/migration`. Hibernate 
 
 ## Service API
 
+The API is documented by an OpenAPI document at `http://localhost:8080/v3/api-docs`. **Swagger UI** at `http://localhost:8080/swagger-ui.html` lists every endpoint and lets you try them from the browser.
+
 Start the application, then create a service. The name becomes part of a host name, so it must start with a letter, use only `a-z`, `0-9` and `-`, and be at most 54 characters. `cpu` and `memory` must be a combination Fargate supports, for example 256 with 512, 1024 or 2048:
 
 ```powershell
