@@ -24,12 +24,14 @@ aws sts get-caller-identity
 
 ## Deploy the dev foundation
 
+From the repository root:
+
 ```powershell
-cd C:\Users\Youssef\mini-paas\infra\environments\dev
+cd infra\environments\dev
 Copy-Item terraform.tfvars.example terraform.tfvars
 notepad terraform.tfvars
 terraform init
-terraform fmt -recursive C:\Users\Youssef\mini-paas\infra
+terraform fmt -recursive ..\..
 terraform validate
 terraform plan
 terraform apply
@@ -46,7 +48,47 @@ When the sandbox is no longer needed, first delete every platform service throug
 terraform destroy
 ```
 
-Task definitions registered by the platform stay behind as inactive revisions after a destroy. They cost nothing; deregistering them is part of the Day 8 teardown.
+Deleting a service through the API removes its ECS service, listener rule and target group and deregisters its task definitions; the service is `DELETED` only once all of that is gone.
+
+## Remote state (S3 with native locking)
+
+The dev state starts local. To move it to S3, once per account:
+
+```powershell
+cd infra\bootstrap
+terraform init
+terraform apply          # creates mini-paas-tfstate-<account-id>-<region>
+terraform output state_bucket_name
+
+cd ..\environments\dev
+Copy-Item backend.tf.example backend.tf
+Copy-Item backend.hcl.example backend.hcl   # fill in the bucket name; backend.hcl is git-ignored
+terraform init -backend-config=backend.hcl -migrate-state
+```
+
+The bucket is versioned, encrypted, private, reachable over TLS only, and protected by `prevent_destroy`. Locking uses S3 lock files (`use_lockfile`, Terraform 1.10+), so no DynamoDB table is needed. The bootstrap's own local state only describes the bucket; if it is lost, `terraform import aws_s3_bucket.state <bucket>` recovers it.
+
+## CI role for GitHub Actions (OIDC)
+
+Set `github_repository = "owner/name"` (and `state_bucket_name` once state is remote) in `terraform.tfvars` and apply. This creates the GitHub OIDC provider and a role that:
+
+- can only be assumed by GitHub Actions runs of that repository's `main` branch and pull requests;
+- has `ReadOnlyAccess` plus read and lock access to the state bucket, enough for `terraform plan` and nothing more.
+
+Then, in the GitHub repository settings, add the variables `AWS_CI_ROLE_ARN` (output `github_ci_role_arn`) and `TF_STATE_BUCKET`, and the secret `BUDGET_NOTIFICATION_EMAIL`. The `Terraform plan (OIDC)` job of `.github/workflows/ci.yml` starts running and writes the plan into the job summary. No AWS keys are stored in GitHub.
+
+## Checks
+
+CI runs these on every push and pull request; locally:
+
+```powershell
+terraform fmt -check -recursive infra
+docker run --rm -v "${PWD}:/data" -w /data/infra ghcr.io/terraform-linters/tflint:latest --recursive
+docker run --rm -v "${PWD}:/data" bridgecrew/checkov:latest -d /data/infra --framework terraform --compact --quiet
+docker run --rm -v "${PWD}:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact
+```
+
+Checkov findings that are deliberate Phase 1 trade-offs (HTTP only, public subnets, no WAF or flow logs, AWS-managed encryption keys, short log retention) are skipped next to the resource with a `#checkov:skip=<id>:<reason>` comment, so every exception is visible in review.
 
 ## Running the control plane with the control-plane role (optional)
 

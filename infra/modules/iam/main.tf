@@ -60,6 +60,8 @@ resource "aws_iam_role" "control_plane" {
 }
 
 data "aws_iam_policy_document" "control_plane" {
+  #checkov:skip=CKV_AWS_111:Tenant resources get generated names at runtime; scoping to paas-* ARNs and tag conditions is a known Phase 2 item.
+  #checkov:skip=CKV_AWS_356:Same as CKV_AWS_111; Describe/List and RegisterTaskDefinition calls do not support resource-level scoping anyway.
   statement {
     sid    = "ManageTaggedTenantCompute"
     effect = "Allow"

@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: gradle
+    directory: /warmup
+    schedule:
+      interval: weekly
+    groups:
+      spring-and-aws:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: terraform
+    directories: ["/infra/environments/dev", "/infra/bootstrap"]
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directories: ["/samples/hello", "/samples/broken"]
+    schedule:
+      interval: weekly

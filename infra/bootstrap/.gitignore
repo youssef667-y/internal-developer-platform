@@ -1,0 +1,4 @@
+# The bootstrap state only describes the state bucket; keep it out of Git like all state.
+*.tfstate
+*.tfstate.*
+.terraform/

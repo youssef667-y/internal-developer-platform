@@ -27,7 +27,6 @@ module "alb" {
   source = "../../modules/alb"
 
   name              = "${var.project_name}-${var.environment}"
-  vpc_id            = module.network.vpc_id
   subnet_ids        = module.network.public_subnet_ids
   security_group_id = module.network.alb_security_group_id
   tags              = local.common_tags
@@ -55,4 +54,15 @@ module "budget" {
   limit_usd          = var.monthly_budget_usd
   notification_email = var.budget_notification_email
   tags               = local.common_tags
+}
+
+# Off until a GitHub repository is configured (github_repository in terraform.tfvars).
+module "github_oidc" {
+  source = "../../modules/github-oidc"
+  count  = var.github_repository == "" ? 0 : 1
+
+  name              = "${var.project_name}-${var.environment}"
+  github_repository = var.github_repository
+  state_bucket_name = var.state_bucket_name
+  tags              = local.common_tags
 }

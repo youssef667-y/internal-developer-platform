@@ -5,3 +5,8 @@ budget_notification_email = "you@example.com"
 
 # Optional: let your sandbox user assume the control-plane role (see README).
 # control_plane_trusted_principal_arns = ["arn:aws:iam::<account-id>:user/<your-user>"]
+
+# Optional: GitHub repository (owner/name) allowed to run terraform plan through OIDC.
+# github_repository = "your-user/mini-paas"
+# Optional: remote state bucket created by infra/bootstrap, for the CI role.
+# state_bucket_name = "mini-paas-tfstate-<account-id>-eu-north-1"

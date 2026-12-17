@@ -1,10 +1,20 @@
 resource "aws_vpc" "this" {
+  #checkov:skip=CKV2_AWS_11:Flow logs cost money per GB; enable them with the Phase 2 observability work.
   cidr_block           = var.vpc_cidr
   enable_dns_support   = true
   enable_dns_hostnames = true
 
   tags = merge(var.tags, {
     Name = "${var.name}-vpc"
+  })
+}
+
+# Nothing uses the VPC's default security group; make sure it allows no traffic at all.
+resource "aws_default_security_group" "this" {
+  vpc_id = aws_vpc.this.id
+
+  tags = merge(var.tags, {
+    Name = "${var.name}-default-deny"
   })
 }
 
@@ -17,6 +27,7 @@ resource "aws_internet_gateway" "this" {
 }
 
 resource "aws_subnet" "public" {
+  #checkov:skip=CKV_AWS_130:Public subnets without NAT by design (ADR 0006); tasks need a public IP to pull images.
   count = length(var.availability_zones)
 
   vpc_id                  = aws_vpc.this.id
@@ -51,6 +62,8 @@ resource "aws_route_table_association" "public" {
 }
 
 resource "aws_security_group" "alb" {
+  #checkov:skip=CKV_AWS_260:The shared ALB is the platform's public HTTP entry point.
+  #checkov:skip=CKV2_AWS_5:Attached to the ALB in the alb module.
   name        = "${var.name}-alb"
   description = "Public HTTP access to the shared Mini-PaaS ALB"
   vpc_id      = aws_vpc.this.id
@@ -64,11 +77,11 @@ resource "aws_security_group" "alb" {
   }
 
   egress {
-    description = "Allow ALB outbound traffic"
+    description = "ALB to targets inside the VPC only"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = [var.vpc_cidr]
   }
 
   tags = merge(var.tags, {
@@ -77,6 +90,8 @@ resource "aws_security_group" "alb" {
 }
 
 resource "aws_security_group" "tasks" {
+  #checkov:skip=CKV_AWS_382:Without NAT or VPC endpoints (ADR 0006) tasks reach registries and AWS APIs over the internet.
+  #checkov:skip=CKV2_AWS_5:Attached to tenant ECS services by the control plane at runtime.
   name        = "${var.name}-tasks"
   description = "Ingress to tenant tasks only from the shared ALB"
   vpc_id      = aws_vpc.this.id

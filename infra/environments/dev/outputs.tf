@@ -45,3 +45,8 @@ output "budget_name" {
 output "services_log_group_name" {
   value = module.ecs_cluster.services_log_group_name
 }
+
+output "github_ci_role_arn" {
+  description = "Role for GitHub Actions (AWS_CI_ROLE_ARN), when github_repository is set."
+  value       = one(module.github_oidc[*].role_arn)
+}

@@ -40,3 +40,15 @@ variable "control_plane_trusted_principal_arns" {
   description = "IAM principals allowed to assume the control-plane role from a laptop."
   default     = []
 }
+
+variable "github_repository" {
+  type        = string
+  description = "GitHub repository (owner/name) whose Actions may assume the read-only CI role. Empty: no CI role."
+  default     = ""
+}
+
+variable "state_bucket_name" {
+  type        = string
+  description = "S3 bucket of the remote state (see infra/bootstrap), so the CI role can read it. Empty while state is local."
+  default     = ""
+}

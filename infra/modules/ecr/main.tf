@@ -1,4 +1,5 @@
 resource "aws_ecr_repository" "this" {
+  #checkov:skip=CKV_AWS_136:Encrypted with AES-256; a customer managed KMS key adds cost without a requirement for it.
   name                 = var.name
   image_tag_mutability = "IMMUTABLE"
 

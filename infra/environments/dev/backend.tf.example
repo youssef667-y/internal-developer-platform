@@ -1,0 +1,6 @@
+# Remote state, once infra/bootstrap has created the bucket. To switch this environment over:
+#   1. copy this file to backend.tf and backend.hcl.example to backend.hcl (fill in the bucket);
+#   2. terraform init -backend-config=backend.hcl -migrate-state
+terraform {
+  backend "s3" {}
+}
