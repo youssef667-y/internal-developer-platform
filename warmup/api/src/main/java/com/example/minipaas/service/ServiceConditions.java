@@ -1,6 +1,7 @@
 package com.example.minipaas.service;
 
 import com.example.minipaas.domain.Deployment;
+import com.example.minipaas.domain.DeploymentStatus;
 import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceStatus;
 import java.util.List;
@@ -12,7 +13,8 @@ import java.util.List;
  * <ul>
  *   <li><b>Progressing</b>: a rollout or teardown is under way.</li>
  *   <li><b>Available</b>: tasks were running when the service was last observed. Stays true
- *       after a failed deployment while the previous revision keeps serving.</li>
+ *       after a failed deployment while the previous revision keeps serving; false from the
+ *       moment a delete is requested, since the teardown stops the tasks.</li>
  *   <li><b>Degraded</b>: the latest deployment failed, or the reconciler keeps hitting errors.</li>
  * </ul>
  */
@@ -61,6 +63,9 @@ final class ServiceConditions {
 		if (service.getStatus() == ServiceStatus.DELETED) {
 			return ConditionResponse.of(AVAILABLE, false, "Deleted", "The service was deleted");
 		}
+		if (service.getStatus() == ServiceStatus.DELETING) {
+			return ConditionResponse.of(AVAILABLE, false, "Deleting", "The service's tasks are being stopped");
+		}
 		Integer running = service.getRunningReplicas();
 		if (running == null) {
 			return ConditionResponse.of(AVAILABLE, null, "NotObserved", "The service has not been observed yet");
@@ -74,7 +79,7 @@ final class ServiceConditions {
 	private static ConditionResponse degraded(Service service, Deployment latest) {
 		if (service.getStatus() == ServiceStatus.DEGRADED) {
 			boolean deploymentFailed = latest != null && !latest.isActive()
-					&& latest.getStatus() != com.example.minipaas.domain.DeploymentStatus.SUCCEEDED;
+					&& latest.getStatus() != DeploymentStatus.SUCCEEDED;
 			return ConditionResponse.of(DEGRADED, true,
 					deploymentFailed ? "DeploymentFailed" : "ReconcileError", service.getLastError());
 		}

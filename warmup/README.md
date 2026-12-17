@@ -197,7 +197,7 @@ A rollout or teardown that is still under way is looked at again after 10 second
 | Condition | True when |
 |---|---|
 | `Progressing` | a deployment, drift repair or teardown is under way |
-| `Available` | tasks were running at the last observation; stays true after a failed deployment while the previous revision serves |
+| `Available` | tasks were running at the last observation; stays true after a failed deployment while the previous revision serves, false once a delete is requested |
 | `Degraded` | the latest deployment failed, or the reconciler keeps hitting errors; `message` says why |
 
 See `docs/adr/0014-reconciler-leases-backoff-and-fencing.md` and `docs/adr/0015-deployment-tracking.md`.

@@ -354,6 +354,10 @@ class ReconcilerEngineTests {
 		assertThat(attempts(serviceId)).as("waiting is not failing").isZero();
 		assertThat(provider.runningRevision(serviceId)).isNull();
 		assertThat(provider.hasRouting(serviceId)).isTrue();
+		JsonNode conditions = conditions(serviceId);
+		assertThat(condition(conditions, "Progressing")).isEqualTo("True/Deleting");
+		assertThat(condition(conditions, "Available")).isEqualTo("False/Deleting");
+		assertThat(condition(conditions, "Degraded")).isEqualTo("False/AsExpected");
 
 		expireLease(serviceId);
 		reconciler.reconcile(serviceId);
@@ -376,6 +380,7 @@ class ReconcilerEngineTests {
 		assertThat(reconciler.reconcile(serviceId)).isTrue();
 		assertThat(status(serviceId)).isEqualTo("DELETING");
 		assertThat(lastError(serviceId)).contains("DELETE_SERVICE");
+		assertThat(condition(conditions(serviceId), "Degraded")).isEqualTo("True/TeardownError");
 		assertThat(provider.runningRevision(serviceId)).as("not redeployed").isNotNull();
 
 		expireLease(serviceId);
