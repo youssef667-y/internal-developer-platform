@@ -130,24 +130,21 @@ Read one service:
 Invoke-RestMethod "http://localhost:8080/services/$($service.id)"
 ```
 
-Request a new deployment. This only records desired state and creates a `PENDING` deployment; the reconciler acts on it. Deploying to a service that is being deleted returns `409 SERVICE_DELETING`:
+Request a new deployment. This only records desired state and creates a `PENDING` deployment; the reconciler acts on it. A deploy changes the desired revision: fields you leave out keep their current value, so a new image needs only `image`. Giving only `replicas` scales the current revision without making a new one. Deploying to a service that is being deleted returns `409 SERVICE_DELETING`:
 
 ```powershell
-$deploymentBody = @{
-  image = "nginx:1.28"
-  cpu = 256
-  memory = 512
-  port = 8080
-  healthCheckPath = "/"
-  replicas = 1
-  env = @{ MODE = "updated" }
-} | ConvertTo-Json
-
 Invoke-RestMethod `
   -Method Post `
   -Uri "http://localhost:8080/services/$($service.id)/deploy" `
   -ContentType "application/json" `
-  -Body $deploymentBody
+  -Body (@{ image = "nginx:1.28" } | ConvertTo-Json)
+
+# Scale without a new revision
+Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://localhost:8080/services/$($service.id)/deploy" `
+  -ContentType "application/json" `
+  -Body (@{ replicas = 2 } | ConvertTo-Json)
 ```
 
 Read deployment history, newest first. Each deployment has a `kind` (`CREATE`, `DEPLOY` or `ROLLBACK`) and the `revisionNumber` it rolled out:
@@ -155,6 +152,40 @@ Read deployment history, newest first. Each deployment has a `kind` (`CREATE`, `
 ```powershell
 Invoke-RestMethod "http://localhost:8080/services/$($service.id)/deployments"
 ```
+
+### Environment variables and secrets
+
+Both reach the container as environment variables and both live in revisions, so every change makes a new revision of the same image and deploys it (deployment `kind` `CONFIG`). A rollback restores them too. Names use letters, digits and `_`; `AWS_*` and `ECS_*` are reserved; one name cannot be both a variable and a secret.
+
+Replace all plain variables (variables left out are removed):
+
+```powershell
+Invoke-RestMethod `
+  -Method Put `
+  -Uri "http://localhost:8080/services/$($service.id)/env" `
+  -ContentType "application/json" `
+  -Body (@{ env = @{ MODE = "production"; FEATURE_X = "on" } } | ConvertTo-Json)
+
+Invoke-RestMethod "http://localhost:8080/services/$($service.id)/env"
+```
+
+Set a secret. The value goes straight to **AWS Secrets Manager** (`paas/{tenantId}/{serviceId}/{NAME}`; with the fake provider, an in-memory store) and never into PostgreSQL. The new revision stores only a reference pinned to the secret's version, and ECS injects the value when the task starts ([ADR 0017](../docs/adr/0017-secrets-in-secrets-manager.md)):
+
+```powershell
+Invoke-RestMethod `
+  -Method Put `
+  -Uri "http://localhost:8080/services/$($service.id)/secrets/DB_PASSWORD" `
+  -ContentType "application/json" `
+  -Body (@{ value = "change-me" } | ConvertTo-Json)
+
+# Names and update times only; values are never returned
+Invoke-RestMethod "http://localhost:8080/services/$($service.id)/secrets"
+
+# Remove it from the service (kept in Secrets Manager for rollbacks until the service is deleted)
+Invoke-RestMethod -Method Delete -Uri "http://localhost:8080/services/$($service.id)/secrets/DB_PASSWORD"
+```
+
+If Secrets Manager cannot be reached, the API answers `502 PROVIDER_UNAVAILABLE` and changes nothing. Deleting the service schedules its secrets for deletion with a 7-day recovery window, after its ECS service is gone.
 
 ### Revisions and rollback
 

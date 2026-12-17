@@ -33,5 +33,5 @@ Option 2. `POST /services/{id}/rollback` points the service's desired state at a
 
 - Rollback gets every property of a normal deploy for free: the lease and fencing, idempotent steps, circuit breaker, drift correction and conditions. The reconciler did not change, and there is no second code path to test against AWS.
 - A rollback to a revision that is already serving (the usual case after a failed deploy) finishes at the first reconcile: the ECS service already runs that task definition, so there is nothing to roll out. It clears the `Degraded` condition.
-- What a rollback cannot undo: anything outside the revision. Environment variables are part of the revision, so they roll back with it. Database migrations (Phase 3) do not, which ADR 0013 will have to address.
+- What a rollback cannot undo: anything outside the revision. Environment variables are part of the revision, and secrets are pinned to a version inside it ([ADR 0017](0017-secrets-in-secrets-manager.md)), so both roll back with it. Database migrations (Phase 3) do not, which ADR 0013 will have to address.
 - Revisions accumulate forever. At scale, old revisions that no deployment references could be pruned; that is not needed now.

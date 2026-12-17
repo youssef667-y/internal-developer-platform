@@ -2,12 +2,14 @@ package com.example.minipaas.service;
 
 import com.example.minipaas.domain.Revision;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 /**
  * An immutable revision of a service.
  *
+ * @param secrets the names of the secrets the revision uses; never values or where they are stored
  * @param desired whether the service's desired state points at this revision
  * @param live    whether this is the revision of the service's last successful deployment, the one
  *                serving traffic unless a newer rollout has since replaced it
@@ -22,6 +24,7 @@ public record RevisionResponse(
 		int port,
 		String healthCheckPath,
 		Map<String, String> env,
+		List<String> secrets,
 		boolean desired,
 		boolean live,
 		Instant createdAt) {
@@ -37,6 +40,7 @@ public record RevisionResponse(
 				revision.getPort(),
 				revision.getHealthCheckPath(),
 				revision.getEnv(),
+				revision.getSecrets().keySet().stream().sorted().toList(),
 				revision.getId().equals(desiredRevisionId),
 				revision.getId().equals(liveRevisionId),
 				revision.getCreatedAt());

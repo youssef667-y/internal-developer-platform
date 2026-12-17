@@ -5,6 +5,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.FakeComputeProvider;
 import com.example.minipaas.provider.ecs.EcsComputeProvider;
+import com.example.minipaas.provider.secrets.FakeSecretStore;
+import com.example.minipaas.provider.secrets.SecretStore;
+import com.example.minipaas.provider.secrets.SecretsManagerSecretStore;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -18,8 +21,10 @@ class ProviderConfigurationTests {
 
 	@Test
 	void usesTheFakeProviderByDefault() {
-		contextRunner.run(context -> assertThat(context.getBean(ComputeProvider.class))
-				.isInstanceOf(FakeComputeProvider.class));
+		contextRunner.run(context -> {
+			assertThat(context.getBean(ComputeProvider.class)).isInstanceOf(FakeComputeProvider.class);
+			assertThat(context.getBean(SecretStore.class)).isInstanceOf(FakeSecretStore.class);
+		});
 	}
 
 	@Test
@@ -38,6 +43,7 @@ class ProviderConfigurationTests {
 				.run(context -> {
 					assertThat(context).hasSingleBean(ComputeProvider.class);
 					assertThat(context.getBean(ComputeProvider.class)).isInstanceOf(EcsComputeProvider.class);
+					assertThat(context.getBean(SecretStore.class)).isInstanceOf(SecretsManagerSecretStore.class);
 				});
 	}
 

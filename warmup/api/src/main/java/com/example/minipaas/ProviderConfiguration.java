@@ -4,6 +4,9 @@ import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.FakeComputeProvider;
 import com.example.minipaas.provider.ecs.EcsComputeProvider;
 import com.example.minipaas.provider.ecs.EcsSettings;
+import com.example.minipaas.provider.secrets.FakeSecretStore;
+import com.example.minipaas.provider.secrets.SecretStore;
+import com.example.minipaas.provider.secrets.SecretsManagerSecretStore;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import java.util.List;
@@ -16,8 +19,9 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.validation.annotation.Validated;
 
 /**
- * Selects the compute provider with {@code provider.type}: {@code fake} (default, in memory) or
- * {@code ecs} (real AWS, configured through {@code provider.ecs.*}).
+ * Selects the providers with {@code provider.type}: {@code fake} (default, in memory) or
+ * {@code ecs} (real AWS: ECS Fargate for compute and Secrets Manager for secrets, configured
+ * through {@code provider.ecs.*}).
  */
 @Configuration(proxyBeanMethods = false)
 public class ProviderConfiguration {
@@ -26,6 +30,12 @@ public class ProviderConfiguration {
 	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
 	ComputeProvider fakeComputeProvider() {
 		return new FakeComputeProvider();
+	}
+
+	@Bean
+	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
+	SecretStore fakeSecretStore() {
+		return new FakeSecretStore();
 	}
 
 	@Configuration(proxyBeanMethods = false)
@@ -40,6 +50,14 @@ public class ProviderConfiguration {
 		@Bean
 		ComputeProvider ecsComputeProvider(EcsProviderProperties properties) {
 			return new EcsComputeProvider(properties.toSettings());
+		}
+
+		/**
+		 * Secrets go to AWS Secrets Manager in the same region as the services.
+		 */
+		@Bean
+		SecretStore secretsManagerSecretStore(EcsProviderProperties properties) {
+			return SecretsManagerSecretStore.forRegion(properties.region());
 		}
 	}
 

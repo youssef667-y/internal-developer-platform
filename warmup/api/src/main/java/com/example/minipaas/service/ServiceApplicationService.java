@@ -8,9 +8,7 @@ import com.example.minipaas.domain.Revision;
 import com.example.minipaas.domain.RevisionRepository;
 import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
-import com.example.minipaas.provider.ecs.FargateTaskSize;
 import java.util.Collection;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -21,47 +19,46 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * The API's use cases. Every write only changes desired state in Postgres and returns; the
- * reconciler does the work in AWS.
+ * The API's use cases for services, revisions and deployments. Every write only changes desired
+ * state in Postgres and returns; the reconciler does the work in AWS. Services are always loaded
+ * through {@link ServiceLookup}, which scopes them to the current tenant.
  */
 @org.springframework.stereotype.Service
 public class ServiceApplicationService {
 
-	private static final UUID DEV_TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
-	private static final List<DeploymentStatus> ACTIVE_DEPLOYMENT_STATUSES =
-			List.of(DeploymentStatus.PENDING, DeploymentStatus.IN_PROGRESS);
 	private final ServiceRepository serviceRepository;
 	private final RevisionRepository revisionRepository;
 	private final DeploymentRepository deploymentRepository;
+	private final ServiceLookup lookup;
+	private final Deployments deployments;
 
-	public ServiceApplicationService(
+	ServiceApplicationService(
 			ServiceRepository serviceRepository,
 			RevisionRepository revisionRepository,
-			DeploymentRepository deploymentRepository) {
+			DeploymentRepository deploymentRepository,
+			ServiceLookup lookup,
+			Deployments deployments) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
+		this.lookup = lookup;
+		this.deployments = deployments;
 	}
 
 	@Transactional
 	public ServiceResponse create(CreateServiceRequest request) {
-		if (serviceRepository.existsByTenantIdAndName(DEV_TENANT_ID, request.name())) {
+		UUID tenantId = lookup.tenantId();
+		if (serviceRepository.existsByTenantIdAndName(tenantId, request.name())) {
 			throw new DuplicateServiceException(request.name());
 		}
-		FargateTaskSize.validate(request.cpu(), request.memory());
+		RevisionDraft draft = new RevisionDraft(request.image(), request.cpu(), request.memory(), request.port(),
+				request.healthCheckPath(), request.env(), Map.of());
+		draft.validate();
 
-		Service service = new Service(DEV_TENANT_ID, request.name(), request.replicas());
+		Service service = new Service(tenantId, request.name(), request.replicas());
 		serviceRepository.saveAndFlush(service);
-		Revision revision = new Revision(
-				service,
-				1,
-				request.image(),
-				request.cpu(),
-				request.memory(),
-				request.port(),
-				request.healthCheckPath(),
-				request.env());
-		revisionRepository.saveAndFlush(revision);
+		Revision revision = revisionRepository.saveAndFlush(new Revision(service, 1, draft.image(), draft.cpu(),
+				draft.memory(), draft.port(), draft.healthCheckPath(), draft.env()));
 		service.setDesiredRevision(revision.getId());
 		serviceRepository.saveAndFlush(service);
 		deploymentRepository.save(new Deployment(service.getId(), revision.getId(), DeploymentKind.CREATE));
@@ -70,43 +67,45 @@ public class ServiceApplicationService {
 
 	@Transactional(readOnly = true)
 	public Page<ServiceResponse> list(Pageable pageable) {
-		return serviceRepository.findByTenantId(DEV_TENANT_ID, pageable).map(this::toResponse);
+		return serviceRepository.findByTenantId(lookup.tenantId(), pageable).map(this::toResponse);
 	}
 
 	@Transactional(readOnly = true)
 	public ServiceResponse get(UUID id) {
-		return toResponse(findService(id));
+		return toResponse(lookup.service(id));
 	}
 
 	/**
-	 * Deploys a new revision built from the request, or an existing revision of the service when
-	 * {@code revisionId} is given.
+	 * Deploys one of three things:
+	 * <ul>
+	 *   <li>an existing revision of the service, when {@code revisionId} is given;</li>
+	 *   <li>a new revision: the desired revision with every other non-null field of the request
+	 *       applied, so that deploying a new image needs only {@code image};</li>
+	 *   <li>the desired revision at a new replica count, when only {@code replicas} is given.</li>
+	 * </ul>
 	 */
 	@Transactional
 	public DeploymentResponse deploy(UUID serviceId, DeployServiceRequest request) {
-		Service service = findLiveService(serviceId);
+		Service service = lookup.liveService(serviceId);
 		Revision revision;
 
 		if (request.revisionId() != null) {
-			revision = findRevision(serviceId, request.revisionId());
+			if (request.changesRevision()) {
+				throw new IllegalArgumentException(
+						"revisionId cannot be combined with image, cpu, memory, port, healthCheckPath or env");
+			}
+			revision = lookup.revision(serviceId, request.revisionId());
+		} else if (request.changesRevision()) {
+			revision = deployments.saveNextRevision(service, RevisionDraft.of(lookup.desiredRevision(service)).with(request));
+		} else if (request.replicas() != null) {
+			revision = lookup.desiredRevision(service);
 		} else {
-			validateNewRevision(request);
-			FargateTaskSize.validate(request.cpu(), request.memory());
-			int nextNumber = revisionRepository.findHighestNumber(serviceId) + 1;
-			revision = new Revision(
-					service,
-					nextNumber,
-					request.image(),
-					request.cpu(),
-					request.memory(),
-					request.port(),
-					request.healthCheckPath(),
-					request.env());
-			revisionRepository.saveAndFlush(revision);
+			throw new IllegalArgumentException(
+					"Nothing to deploy: give a revisionId, the revision fields to change, or replicas");
 		}
 
 		int replicas = request.replicas() == null ? service.getReplicas() : request.replicas();
-		return startDeployment(service, revision, replicas, DeploymentKind.DEPLOY);
+		return deployments.start(service, revision, replicas, DeploymentKind.DEPLOY);
 	}
 
 	/**
@@ -120,13 +119,13 @@ public class ServiceApplicationService {
 	 */
 	@Transactional
 	public DeploymentResponse rollback(UUID serviceId, RollbackRequest request) {
-		Service service = findLiveService(serviceId);
+		Service service = lookup.liveService(serviceId);
 		RollbackRequest rollback = request == null ? RollbackRequest.PREVIOUS : request;
 		UUID desiredRevisionId = service.getDesiredRevisionId();
 		Revision target;
 
 		if (rollback.revisionId() != null) {
-			target = findRevision(serviceId, rollback.revisionId());
+			target = lookup.revision(serviceId, rollback.revisionId());
 			if (target.getId().equals(desiredRevisionId) && !latestDeploymentFailed(serviceId)) {
 				throw new RollbackNotPossibleException(
 						"Revision " + target.getNumber() + " is already the service's desired revision");
@@ -137,24 +136,23 @@ public class ServiceApplicationService {
 							serviceId, DeploymentStatus.SUCCEEDED, desiredRevisionId)
 					.orElseThrow(() -> new RollbackNotPossibleException(
 							"No earlier revision of the service was ever deployed successfully"));
-			target = findRevision(serviceId, previous.getRevisionId());
+			target = lookup.revision(serviceId, previous.getRevisionId());
 		}
 
-		return startDeployment(service, target, service.getReplicas(), DeploymentKind.ROLLBACK);
+		return deployments.start(service, target, service.getReplicas(), DeploymentKind.ROLLBACK);
 	}
 
 	@Transactional(readOnly = true)
 	public Page<DeploymentResponse> deployments(UUID serviceId, Pageable pageable) {
-		findService(serviceId);
-		Page<Deployment> deployments = deploymentRepository.findByServiceIdOrderByCreatedAtDesc(serviceId, pageable);
-		Map<UUID, Integer> numbers = revisionNumbers(deployments.map(Deployment::getRevisionId).toList());
-		return deployments.map(deployment ->
-				DeploymentResponse.from(deployment, numbers.get(deployment.getRevisionId())));
+		lookup.service(serviceId);
+		Page<Deployment> page = deploymentRepository.findByServiceIdOrderByCreatedAtDesc(serviceId, pageable);
+		Map<UUID, Integer> numbers = revisionNumbers(page.map(Deployment::getRevisionId).toList());
+		return page.map(deployment -> DeploymentResponse.from(deployment, numbers.get(deployment.getRevisionId())));
 	}
 
 	@Transactional(readOnly = true)
 	public Page<RevisionResponse> revisions(UUID serviceId, Pageable pageable) {
-		Service service = findService(serviceId);
+		Service service = lookup.service(serviceId);
 		UUID liveRevisionId = liveRevisionId(serviceId);
 		return revisionRepository.findByServiceId(serviceId, pageable)
 				.map(revision -> RevisionResponse.from(revision, service.getDesiredRevisionId(), liveRevisionId));
@@ -162,30 +160,17 @@ public class ServiceApplicationService {
 
 	@Transactional(readOnly = true)
 	public RevisionResponse revision(UUID serviceId, UUID revisionId) {
-		Service service = findService(serviceId);
+		Service service = lookup.service(serviceId);
 		return RevisionResponse.from(
-				findRevision(serviceId, revisionId), service.getDesiredRevisionId(), liveRevisionId(serviceId));
+				lookup.revision(serviceId, revisionId), service.getDesiredRevisionId(), liveRevisionId(serviceId));
 	}
 
 	@Transactional
 	public ServiceResponse delete(UUID serviceId) {
-		Service service = findService(serviceId);
+		Service service = lookup.service(serviceId);
 		service.markDeleting();
 		serviceRepository.save(service);
 		return toResponse(service);
-	}
-
-	/**
-	 * Points the service at {@code revision} and records a pending deployment for it. Only the
-	 * latest deployment is rolled out; earlier ones still under way end here as superseded.
-	 */
-	private DeploymentResponse startDeployment(Service service, Revision revision, int replicas, DeploymentKind kind) {
-		service.requestDeployment(revision.getId(), replicas);
-		serviceRepository.saveAndFlush(service);
-		Deployment deployment = new Deployment(service.getId(), revision.getId(), kind);
-		deploymentRepository.findByServiceIdAndStatusIn(service.getId(), ACTIVE_DEPLOYMENT_STATUSES)
-				.forEach(active -> active.supersede(deployment.getId()));
-		return DeploymentResponse.from(deploymentRepository.save(deployment), revision.getNumber());
 	}
 
 	private boolean latestDeploymentFailed(UUID serviceId) {
@@ -223,44 +208,5 @@ public class ServiceApplicationService {
 
 	private static Integer numberOf(Map<UUID, Integer> numbers, UUID revisionId) {
 		return revisionId == null ? null : numbers.get(revisionId);
-	}
-
-	private Service findService(UUID serviceId) {
-		return serviceRepository.findById(serviceId)
-				.filter(service -> service.getTenantId().equals(DEV_TENANT_ID))
-				.orElseThrow(() -> new ServiceNotFoundException(serviceId));
-	}
-
-	/**
-	 * A service that can still change: not deleted and not being deleted.
-	 */
-	private Service findLiveService(UUID serviceId) {
-		Service service = findService(serviceId);
-		if (service.isDeletingOrDeleted()) {
-			throw new ServiceDeletingException(serviceId);
-		}
-		return service;
-	}
-
-	/**
-	 * A revision of the service. A revision of another service is reported as not found, so that
-	 * its existence is not revealed.
-	 */
-	private Revision findRevision(UUID serviceId, UUID revisionId) {
-		return revisionRepository.findByIdAndServiceId(revisionId, serviceId)
-				.orElseThrow(() -> new RevisionNotFoundException(revisionId));
-	}
-
-	private void validateNewRevision(DeployServiceRequest request) {
-		if (request.image() == null || request.image().isBlank()
-				|| request.cpu() == null
-				|| request.memory() == null
-				|| request.port() == null
-				|| request.healthCheckPath() == null
-				|| request.healthCheckPath().isBlank()
-				|| request.replicas() == null) {
-			throw new IllegalArgumentException(
-					"image, cpu, memory, port, healthCheckPath, and replicas are required for a new revision");
-		}
 	}
 }

@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.example.minipaas.domain.Revision;
+import com.example.minipaas.domain.SecretReference;
 import com.example.minipaas.provider.ObservedState;
 import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.provider.RoutingRef;
@@ -144,6 +145,28 @@ class EcsComputeProviderTest {
 				.containsEntry("tenant", TENANT_ID.toString())
 				.containsEntry("service", spec.serviceId().toString())
 				.containsEntry("paas-revision", revision.getId().toString());
+	}
+
+	@Test
+	void injectsSecretsPinnedToTheirVersionAndNeverAsPlainEnvironment() {
+		com.example.minipaas.domain.Service service = new com.example.minipaas.domain.Service(TENANT_ID, "demo", 1);
+		String arn = "arn:aws:secretsmanager:eu-north-1:000000000000:secret:paas/t/s/DB_PASSWORD-AbCdEf";
+		Revision withSecrets = new Revision(service, 2, "nginx:1.27", 256, 512, 8080, "/", Map.of("MODE", "dev"),
+				Map.of("DB_PASSWORD", new SecretReference(arn, "version-1", java.time.Instant.now())));
+		when(ecs.describeTaskDefinition(any(DescribeTaskDefinitionRequest.class)))
+				.thenThrow(clientException("Unable to describe task definition."));
+		when(ecs.registerTaskDefinition(any(RegisterTaskDefinitionRequest.class))).thenReturn(registered(1));
+
+		provider.ensureTaskDefinition(new ServiceSpec(service.getId(), TENANT_ID, "demo", 8080, "/"), withSecrets);
+
+		ArgumentCaptor<RegisterTaskDefinitionRequest> request = ArgumentCaptor.forClass(RegisterTaskDefinitionRequest.class);
+		verify(ecs).registerTaskDefinition(request.capture());
+		ContainerDefinition container = request.getValue().containerDefinitions().get(0);
+		assertThat(container.secrets()).singleElement().satisfies(secret -> {
+			assertThat(secret.name()).isEqualTo("DB_PASSWORD");
+			assertThat(secret.valueFrom()).isEqualTo(arn + ":::version-1");
+		});
+		assertThat(container.environment()).extracting(KeyValuePair::name).containsExactly("MODE");
 	}
 
 	@Test

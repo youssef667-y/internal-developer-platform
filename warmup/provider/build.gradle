@@ -3,6 +3,7 @@ dependencies {
 	implementation platform('software.amazon.awssdk:bom:2.59.16')
 	implementation 'software.amazon.awssdk:ecs'
 	implementation 'software.amazon.awssdk:elasticloadbalancingv2'
+	implementation 'software.amazon.awssdk:secretsmanager'
 	testImplementation 'org.junit.jupiter:junit-jupiter'
 	testImplementation 'org.assertj:assertj-core'
 	testImplementation 'org.mockito:mockito-core'

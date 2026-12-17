@@ -14,6 +14,7 @@ import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
 import com.example.minipaas.provider.FakeComputeProvider;
 import com.example.minipaas.provider.ProviderOperation;
+import com.example.minipaas.provider.secrets.SecretStore;
 import com.example.minipaas.reconciler.ReconcilerEngine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -83,6 +84,9 @@ class ReconcilerEngineTests {
 
 	@Autowired
 	private PlatformTransactionManager transactionManager;
+
+	@Autowired
+	private SecretStore secretStore;
 
 	private final TestRestTemplate restTemplate = new TestRestTemplate();
 	private FakeComputeProvider provider;
@@ -506,7 +510,7 @@ class ReconcilerEngineTests {
 
 	private ReconcilerEngine engine(ComputeProvider computeProvider) {
 		return new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
-				transactionManager);
+				secretStore, transactionManager);
 	}
 
 	/**

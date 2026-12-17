@@ -14,6 +14,7 @@ import com.example.minipaas.provider.ObservedState.Rollout;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
+import com.example.minipaas.provider.secrets.SecretStore;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -87,6 +88,7 @@ public class ReconcilerEngine {
 	private final RevisionRepository revisionRepository;
 	private final DeploymentRepository deploymentRepository;
 	private final ComputeProvider computeProvider;
+	private final SecretStore secretStore;
 	private final TransactionTemplate transactions;
 	private final Clock clock;
 
@@ -96,8 +98,9 @@ public class ReconcilerEngine {
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
+			SecretStore secretStore,
 			PlatformTransactionManager transactionManager) {
-		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
+		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider, secretStore,
 				transactionManager, Clock.systemUTC());
 	}
 
@@ -106,12 +109,14 @@ public class ReconcilerEngine {
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
+			SecretStore secretStore,
 			PlatformTransactionManager transactionManager,
 			Clock clock) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
 		this.computeProvider = computeProvider;
+		this.secretStore = secretStore;
 		this.transactions = new TransactionTemplate(transactionManager);
 		this.clock = clock;
 	}
@@ -236,7 +241,13 @@ public class ReconcilerEngine {
 	private Outcome converge(Work work, Lease lease) {
 		if (work.mode() == Mode.TEARDOWN) {
 			renew(lease);
-			return new Outcome(null, null, computeProvider.deleteService(work.spec()));
+			boolean computeGone = computeProvider.deleteService(work.spec());
+			if (computeGone) {
+				// Secrets last: no task is left that could still need them.
+				renew(lease);
+				secretStore.deleteAll(work.spec().tenantId(), work.spec().serviceId());
+			}
+			return new Outcome(null, null, computeGone);
 		}
 
 		renew(lease);

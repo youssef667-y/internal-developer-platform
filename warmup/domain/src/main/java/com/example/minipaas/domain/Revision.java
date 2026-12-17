@@ -46,6 +46,14 @@ public class Revision {
 	@JdbcTypeCode(SqlTypes.JSON)
 	private Map<String, String> env = new HashMap<>();
 
+	/**
+	 * Secrets by environment variable name. Only references are stored; the values stay in the
+	 * secret store.
+	 */
+	@Column(nullable = false, columnDefinition = "jsonb")
+	@JdbcTypeCode(SqlTypes.JSON)
+	private Map<String, SecretReference> secrets = new HashMap<>();
+
 	@Column(name = "created_at", nullable = false)
 	private Instant createdAt;
 
@@ -54,6 +62,11 @@ public class Revision {
 
 	public Revision(Service service, int number, String image, int cpu, int memory,
 			int port, String healthCheckPath, Map<String, String> env) {
+		this(service, number, image, cpu, memory, port, healthCheckPath, env, Map.of());
+	}
+
+	public Revision(Service service, int number, String image, int cpu, int memory,
+			int port, String healthCheckPath, Map<String, String> env, Map<String, SecretReference> secrets) {
 		this.id = UUID.randomUUID();
 		this.service = service;
 		this.number = number;
@@ -63,6 +76,7 @@ public class Revision {
 		this.port = port;
 		this.healthCheckPath = healthCheckPath;
 		this.env = env == null ? new HashMap<>() : new HashMap<>(env);
+		this.secrets = secrets == null ? new HashMap<>() : new HashMap<>(secrets);
 		this.createdAt = Instant.now();
 	}
 
@@ -75,5 +89,6 @@ public class Revision {
 	public int getPort() { return port; }
 	public String getHealthCheckPath() { return healthCheckPath; }
 	public Map<String, String> getEnv() { return Map.copyOf(env); }
+	public Map<String, SecretReference> getSecrets() { return Map.copyOf(secrets); }
 	public Instant getCreatedAt() { return createdAt; }
 }

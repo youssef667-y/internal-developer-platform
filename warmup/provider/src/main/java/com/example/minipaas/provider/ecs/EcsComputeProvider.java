@@ -1,6 +1,7 @@
 package com.example.minipaas.provider.ecs;
 
 import com.example.minipaas.domain.Revision;
+import com.example.minipaas.domain.SecretReference;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.ObservedState;
 import com.example.minipaas.provider.ProviderFailure;
@@ -8,7 +9,7 @@ import com.example.minipaas.provider.ProviderOperation;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
 import com.example.minipaas.provider.TaskDefinitionRef;
-import java.time.Duration;
+import com.example.minipaas.provider.aws.AwsCalls;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -17,11 +18,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
-import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.core.exception.SdkException;
-import software.amazon.awssdk.core.retry.RetryMode;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.ecs.EcsClient;
 import software.amazon.awssdk.services.ecs.EcsClientBuilder;
@@ -52,6 +50,7 @@ import software.amazon.awssdk.services.ecs.model.NetworkMode;
 import software.amazon.awssdk.services.ecs.model.PortMapping;
 import software.amazon.awssdk.services.ecs.model.PropagateTags;
 import software.amazon.awssdk.services.ecs.model.RegisterTaskDefinitionRequest;
+import software.amazon.awssdk.services.ecs.model.Secret;
 import software.amazon.awssdk.services.ecs.model.Service;
 import software.amazon.awssdk.services.ecs.model.ServiceEvent;
 import software.amazon.awssdk.services.ecs.model.ServiceField;
@@ -407,6 +406,14 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		List<KeyValuePair> environment = new TreeMap<>(revision.getEnv()).entrySet().stream()
 				.map(entry -> KeyValuePair.builder().name(entry.getKey()).value(entry.getValue()).build())
 				.toList();
+		// ECS fetches each secret when a task starts, using the execution role. Pinning the version
+		// keeps a revision's secrets fixed: later changes make a new revision instead.
+		List<Secret> secrets = new TreeMap<>(revision.getSecrets()).entrySet().stream()
+				.map(entry -> Secret.builder()
+						.name(entry.getKey())
+						.valueFrom(secretValueFrom(entry.getValue()))
+						.build())
+				.toList();
 		ContainerDefinition container = ContainerDefinition.builder()
 				.name(CONTAINER_NAME)
 				.image(revision.getImage())
@@ -416,6 +423,7 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 						.protocol(TransportProtocol.TCP)
 						.build())
 				.environment(environment)
+				.secrets(secrets)
 				.logConfiguration(LogConfiguration.builder()
 						.logDriver(LogDriver.AWSLOGS)
 						.options(Map.of(
@@ -545,30 +553,20 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 		});
 	}
 
-	private static String errorMessage(SdkException exception) {
-		if (exception instanceof AwsServiceException serviceException) {
-			AwsErrorDetails details = serviceException.awsErrorDetails();
-			if (details != null && details.errorMessage() != null) {
-				return details.errorCode() == null
-						? details.errorMessage()
-						: details.errorCode() + ": " + details.errorMessage();
-			}
-		}
-		return exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
+	/**
+	 * {@code <secret ARN>:<json key>:<version stage>:<version id>}, with the key and stage left
+	 * empty: the whole secret string, at exactly the pinned version.
+	 */
+	static String secretValueFrom(SecretReference reference) {
+		return reference.arn() + ":::" + reference.versionId();
 	}
 
-	/**
-	 * Standard retry mode retries throttling and transient errors with jittered backoff. The
-	 * timeouts bound every call, retries included, so that one reconciler step cannot outlive the
-	 * reconciler's lease (see ReconcilerEngine.LEASE_DURATION).
-	 */
-	static final Duration CALL_TIMEOUT = Duration.ofSeconds(15);
-	static final Duration CALL_ATTEMPT_TIMEOUT = Duration.ofSeconds(5);
+	private static String errorMessage(SdkException exception) {
+		return AwsCalls.errorMessage(exception);
+	}
 
 	private static void configureCalls(ClientOverrideConfiguration.Builder configuration) {
-		configuration.retryStrategy(RetryMode.STANDARD)
-				.apiCallTimeout(CALL_TIMEOUT)
-				.apiCallAttemptTimeout(CALL_ATTEMPT_TIMEOUT);
+		AwsCalls.configure(configuration);
 	}
 
 	private static EcsClient buildEcsClient(EcsSettings settings) {

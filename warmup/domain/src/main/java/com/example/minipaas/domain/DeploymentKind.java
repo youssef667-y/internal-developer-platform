@@ -10,5 +10,7 @@ public enum DeploymentKind {
 	/** A new revision, or an existing one, was deployed. */
 	DEPLOY,
 	/** An earlier revision was deployed again through the rollback endpoint. */
-	ROLLBACK
+	ROLLBACK,
+	/** Environment variables or secrets changed, which makes a new revision of the same image. */
+	CONFIG
 }

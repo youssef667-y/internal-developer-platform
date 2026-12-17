@@ -1,3 +1,13 @@
+data "aws_region" "current" {}
+
+data "aws_caller_identity" "current" {}
+
+locals {
+  # Tenant secrets are named paas/{tenantId}/{serviceId}/{NAME} (Phase 2). Secrets Manager adds a
+  # random suffix to every ARN, hence the trailing wildcard.
+  tenant_secrets_arn = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:paas/*"
+}
+
 data "aws_iam_policy_document" "ecs_task_assume_role" {
   statement {
     effect = "Allow"
@@ -20,6 +30,31 @@ resource "aws_iam_role" "ecs_execution" {
 resource "aws_iam_role_policy_attachment" "ecs_execution" {
   role       = aws_iam_role.ecs_execution.name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+# ECS reads a task's secrets with the execution role when the task starts. The role is shared by
+# every tenant service, so it can read every platform secret; a tenant still only receives the
+# secrets named in its own task definition, and only the control plane writes task definitions
+# (ADR 0017).
+data "aws_iam_policy_document" "ecs_execution_secrets" {
+  statement {
+    sid       = "ReadTenantSecretsForTaskStartup"
+    effect    = "Allow"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [local.tenant_secrets_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "secretsmanager:ResourceTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_execution_secrets" {
+  name   = "${var.name}-ecs-execution-secrets"
+  role   = aws_iam_role.ecs_execution.id
+  policy = data.aws_iam_policy_document.ecs_execution_secrets.json
 }
 
 data "aws_iam_policy_document" "control_plane_assume_role" {
@@ -115,6 +150,50 @@ data "aws_iam_policy_document" "control_plane" {
       "ecr:DescribeRepositories",
       "ecr:GetDownloadUrlForLayer"
     ]
+    resources = ["*"]
+  }
+
+  # Tenant secrets (Phase 2). Writes are limited to the paas/ name prefix and to secrets tagged
+  # managed-by=paas; the control plane never reads a secret value back.
+  statement {
+    sid       = "CreateTaggedTenantSecrets"
+    effect    = "Allow"
+    actions   = ["secretsmanager:CreateSecret", "secretsmanager:TagResource"]
+    resources = [local.tenant_secrets_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  statement {
+    sid       = "WriteAndDeleteOwnTenantSecrets"
+    effect    = "Allow"
+    actions   = ["secretsmanager:PutSecretValue", "secretsmanager:DeleteSecret"]
+    resources = [local.tenant_secrets_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "secretsmanager:ResourceTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  # DescribeSecret runs before the secret exists, when no tag can match yet; it returns metadata
+  # only, never the value.
+  statement {
+    sid       = "DescribeTenantSecrets"
+    effect    = "Allow"
+    actions   = ["secretsmanager:DescribeSecret"]
+    resources = [local.tenant_secrets_arn]
+  }
+
+  statement {
+    sid       = "ListSecretsForTeardown"
+    effect    = "Allow"
+    actions   = ["secretsmanager:ListSecrets"]
     resources = ["*"]
   }
 

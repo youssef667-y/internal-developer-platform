@@ -2,10 +2,15 @@ package com.example.minipaas.web;
 
 import com.example.minipaas.service.DuplicateServiceException;
 import com.example.minipaas.service.RevisionNotFoundException;
+import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.service.RollbackNotPossibleException;
+import com.example.minipaas.service.SecretNotFoundException;
 import com.example.minipaas.service.ServiceDeletingException;
 import com.example.minipaas.service.ServiceNotFoundException;
 import java.util.stream.Collectors;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.mapping.PropertyReferenceException;
 import org.springframework.http.HttpStatus;
@@ -19,6 +24,8 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 @RestControllerAdvice
 public class ApiExceptionHandler {
 
+	private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
+
 	@ExceptionHandler(ServiceNotFoundException.class)
 	ResponseEntity<ApiError> notFound(ServiceNotFoundException exception) {
 		return ResponseEntity.status(HttpStatus.NOT_FOUND)
@@ -29,6 +36,31 @@ public class ApiExceptionHandler {
 	ResponseEntity<ApiError> revisionNotFound(RevisionNotFoundException exception) {
 		return ResponseEntity.status(HttpStatus.NOT_FOUND)
 				.body(ApiError.of("REVISION_NOT_FOUND", exception.getMessage()));
+	}
+
+	@ExceptionHandler(SecretNotFoundException.class)
+	ResponseEntity<ApiError> secretNotFound(SecretNotFoundException exception) {
+		return ResponseEntity.status(HttpStatus.NOT_FOUND)
+				.body(ApiError.of("SECRET_NOT_FOUND", exception.getMessage()));
+	}
+
+	/**
+	 * The secret store failed while the API wrote a secret. Details stay in the log; the client
+	 * only learns that it can retry.
+	 */
+	@ExceptionHandler(ProviderFailure.class)
+	ResponseEntity<ApiError> providerFailure(ProviderFailure exception) {
+		log.warn("Provider call from the API failed: {}", exception.getMessage());
+		return ResponseEntity.status(HttpStatus.BAD_GATEWAY)
+				.body(ApiError.of("PROVIDER_UNAVAILABLE", "The platform could not reach AWS; retry the request"));
+	}
+
+	/** Two requests raced, for example to create the same revision number or service name. */
+	@ExceptionHandler(DataIntegrityViolationException.class)
+	ResponseEntity<ApiError> integrityViolation(DataIntegrityViolationException exception) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(ApiError.of("CONCURRENT_MODIFICATION",
+						"The service was modified by another request; retry the request"));
 	}
 
 	@ExceptionHandler(IllegalArgumentException.class)
