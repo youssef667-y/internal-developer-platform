@@ -61,6 +61,7 @@ export function LogsViewer({ serviceId }: { serviceId: string }) {
             aria-label="Filter"
             className="w-48"
             placeholder="Filter, e.g. ERROR"
+            title={'CloudWatch Logs filter pattern: every word must appear. Quote text with spaces or symbols, e.g. "GET /health".'}
             value={filterInput}
             maxLength={200}
             onChange={(e) => setFilterInput(e.target.value)}
