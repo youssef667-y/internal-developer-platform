@@ -1,0 +1,6 @@
+**/build/
+**/bin/
+.gradle/
+src/
+*.md
+docker-compose.yml

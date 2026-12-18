@@ -3,6 +3,14 @@ data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
 
 locals {
+  account_id = data.aws_caller_identity.current.account_id
+  region     = data.aws_region.current.name
+
+  tenant_ecs_services_arn  = "arn:aws:ecs:${local.region}:${local.account_id}:service/${var.cluster_name}/paas-*"
+  tenant_target_groups_arn = "arn:aws:elasticloadbalancing:${local.region}:${local.account_id}:targetgroup/paas-*/*"
+  # listener/app/<lb>/<lb id>/<listener id> -> listener-rule/app/<lb>/<lb id>/<listener id>/<rule id>
+  listener_rules_arn = "${replace(var.listener_arn, ":listener/", ":listener-rule/")}/*"
+
   # Tenant secrets are named paas/{tenantId}/{serviceId}/{NAME} (Phase 2). Secrets Manager adds a
   # random suffix to every ARN, hence the trailing wildcard.
   tenant_secrets_arn = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:paas/*"
@@ -95,10 +103,12 @@ resource "aws_iam_role" "control_plane" {
 }
 
 data "aws_iam_policy_document" "control_plane" {
-  #checkov:skip=CKV_AWS_111:Tenant resources get generated names at runtime; scoping to paas-* ARNs and tag conditions is a known Phase 2 item.
-  #checkov:skip=CKV_AWS_356:Same as CKV_AWS_111; Describe/List and RegisterTaskDefinition calls do not support resource-level scoping anyway.
+  #checkov:skip=CKV_AWS_111:Only Describe/List calls and RegisterTaskDefinition/DeregisterTaskDefinition, which have no resource-level permissions, use "*"; every other write is scoped to paas-* names or managed-by=paas tags.
+  #checkov:skip=CKV_AWS_356:Same as CKV_AWS_111.
+
+  # Reads, and the two task definition calls that IAM cannot scope to a resource.
   statement {
-    sid    = "ManageTaggedTenantCompute"
+    sid    = "ReadComputeAndRegisterTaskDefinitions"
     effect = "Allow"
     actions = [
       "ecs:DescribeClusters",
@@ -107,20 +117,34 @@ data "aws_iam_policy_document" "control_plane" {
       "ecs:DescribeTasks",
       "ecs:ListTasks",
       "ecs:ListTagsForResource",
-      "ecs:RegisterTaskDefinition",
       "ecs:ListTaskDefinitions",
+      "ecs:RegisterTaskDefinition",
       "ecs:DeregisterTaskDefinition",
-      "ecs:CreateService",
-      "ecs:UpdateService",
-      "ecs:DeleteService",
-      "ecs:TagResource",
-      "ecs:UntagResource"
     ]
     resources = ["*"]
   }
 
+  # Tenant ECS services are named paas-<tenant>-<name>. The control plane's own service, in the
+  # same cluster, is not, so the control plane can never change or delete itself.
   statement {
-    sid    = "ManageLoadBalancingForTenantServices"
+    sid       = "ManageTenantServicesOnly"
+    effect    = "Allow"
+    actions   = ["ecs:CreateService", "ecs:UpdateService", "ecs:DeleteService"]
+    resources = [local.tenant_ecs_services_arn]
+  }
+
+  statement {
+    sid     = "TagTenantComputeOnly"
+    effect  = "Allow"
+    actions = ["ecs:TagResource", "ecs:UntagResource"]
+    resources = [
+      local.tenant_ecs_services_arn,
+      "arn:aws:ecs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:task-definition/paas-*:*",
+    ]
+  }
+
+  statement {
+    sid    = "ReadLoadBalancing"
     effect = "Allow"
     actions = [
       "elasticloadbalancing:DescribeListeners",
@@ -128,17 +152,65 @@ data "aws_iam_policy_document" "control_plane" {
       "elasticloadbalancing:DescribeTargetGroups",
       "elasticloadbalancing:DescribeTargetHealth",
       "elasticloadbalancing:DescribeTags",
+    ]
+    resources = ["*"]
+  }
+
+  # Target groups are named paas-<service id>.
+  statement {
+    sid    = "ManageTenantTargetGroupsOnly"
+    effect = "Allow"
+    actions = [
       "elasticloadbalancing:CreateTargetGroup",
       "elasticloadbalancing:DeleteTargetGroup",
       "elasticloadbalancing:ModifyTargetGroup",
       "elasticloadbalancing:ModifyTargetGroupAttributes",
-      "elasticloadbalancing:CreateRule",
-      "elasticloadbalancing:DeleteRule",
-      "elasticloadbalancing:ModifyRule",
       "elasticloadbalancing:AddTags",
-      "elasticloadbalancing:RemoveTags"
+      "elasticloadbalancing:RemoveTags",
     ]
-    resources = ["*"]
+    resources = [local.tenant_target_groups_arn]
+  }
+
+  # Rules on the platform listener: new ones must carry managed-by=paas, and only rules carrying
+  # it can be changed or deleted. The control plane's own rule (Terraform's, managed-by=terraform)
+  # and the listener's default action are out of reach.
+  statement {
+    sid       = "CreateTaggedTenantRules"
+    effect    = "Allow"
+    actions   = ["elasticloadbalancing:CreateRule"]
+    resources = [var.listener_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  statement {
+    sid       = "TagRulesWhenCreated"
+    effect    = "Allow"
+    actions   = ["elasticloadbalancing:AddTags"]
+    resources = [local.listener_rules_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "elasticloadbalancing:CreateAction"
+      values   = ["CreateRule"]
+    }
+  }
+
+  statement {
+    sid       = "ManageTaggedTenantRulesOnly"
+    effect    = "Allow"
+    actions   = ["elasticloadbalancing:ModifyRule", "elasticloadbalancing:DeleteRule"]
+    resources = [local.listener_rules_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/managed-by"
+      values   = ["paas"]
+    }
   }
 
   statement {

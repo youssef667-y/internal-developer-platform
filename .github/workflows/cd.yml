@@ -1,0 +1,155 @@
+name: CD
+
+# Deploys the control plane image and the UI to AWS (Phase 2, item 4).
+#
+# Gate: the deploy job runs in the GitHub environment "production". Give that environment
+# required reviewers (Settings > Environments) and nothing reaches AWS until someone approves.
+# The deploy role only trusts tokens issued to that environment
+# (sub = repo:<owner>/<name>:environment:production), so no other workflow, branch or pull request
+# can assume it, whatever its YAML says.
+#
+# Runs after CI succeeds on main, or by hand. Needs repository variables AWS_DEPLOY_ROLE_ARN
+# (output github_deploy_role_arn), CONTROL_PLANE_ECR_REPOSITORY (control_plane_ecr_repository_url),
+# ECS_CLUSTER, CONTROL_PLANE_SERVICE, CONTROL_PLANE_TASK_FAMILY, UI_BUCKET and
+# CLOUDFRONT_DISTRIBUTION_ID (the matching outputs). No AWS keys are stored anywhere.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'eu-north-1' }}
+  # The commit CI tested, or the one chosen by hand.
+  COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  build:
+    name: Build and scan
+    if: >
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMMIT }}
+      - name: Control plane image
+        run: docker build -t control-plane:${COMMIT} warmup
+      # Reviewers see the scan before they approve. Fixable HIGH and CRITICAL findings stop here.
+      - name: Trivy image scan
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.77.0
+          image --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL --no-progress
+          control-plane:${COMMIT}
+      - name: Save image
+        run: docker save control-plane:${COMMIT} | gzip > control-plane.tar.gz
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: UI build
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            control-plane.tar.gz
+            ui/dist/
+          retention-days: 7
+
+  deploy:
+    name: Deploy to AWS
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.url.outputs.url }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Push image
+        env:
+          REPOSITORY: ${{ vars.CONTROL_PLANE_ECR_REPOSITORY }}
+        run: |
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REPOSITORY%%/*}"
+          gunzip -c control-plane.tar.gz | docker load
+          docker tag "control-plane:${COMMIT}" "${REPOSITORY}:${COMMIT}"
+          # Tags are immutable: a re-run of the same commit reuses the pushed image.
+          if aws ecr describe-images --repository-name "${REPOSITORY#*/}" --image-ids imageTag="${COMMIT}" > /dev/null 2>&1; then
+            echo "Image ${COMMIT} already pushed"
+          else
+            docker push "${REPOSITORY}:${COMMIT}"
+          fi
+      # The latest revision of the family carries Terraform's settings; only the image changes.
+      - name: Register task definition
+        id: task
+        env:
+          REPOSITORY: ${{ vars.CONTROL_PLANE_ECR_REPOSITORY }}
+          FAMILY: ${{ vars.CONTROL_PLANE_TASK_FAMILY }}
+        run: |
+          aws ecs describe-task-definition --task-definition "$FAMILY" --include TAGS > current.json
+          jq --arg image "${REPOSITORY}:${COMMIT}" '
+            .taskDefinition + {tags: .tags}
+            | .containerDefinitions[0].image = $image
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)' current.json > next.json
+          arn=$(aws ecs register-task-definition --cli-input-json file://next.json --query taskDefinition.taskDefinitionArn --output text)
+          echo "revision=${arn##*/}" >> "$GITHUB_OUTPUT"
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+      # The ECS circuit breaker rolls back by itself if the new tasks never become healthy;
+      # then "services-stable" fails this job.
+      - name: Roll out control plane
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          SERVICE: ${{ vars.CONTROL_PLANE_SERVICE }}
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "${{ steps.task.outputs.arn }}" > /dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+          running=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].deployments[?status==`PRIMARY`].taskDefinition' --output text)
+          if [ "$running" != "${{ steps.task.outputs.arn }}" ]; then
+            echo "::error::The new revision did not become healthy; ECS rolled back to ${running##*/}"
+            exit 1
+          fi
+      # Hashed assets first, then index.html, so a browser never loads an index whose assets are
+      # missing; then stale files go. config.json is Terraform's and is never touched here.
+      - name: Publish UI
+        env:
+          BUCKET: ${{ vars.UI_BUCKET }}
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          aws s3 sync ui/dist/assets "s3://${BUCKET}/assets" --cache-control 'public, max-age=31536000, immutable'
+          aws s3 sync ui/dist "s3://${BUCKET}" --exclude 'assets/*' --exclude config.json --cache-control no-cache
+          aws s3 sync ui/dist "s3://${BUCKET}" --delete --exclude config.json --size-only
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths '/index.html' '/' > /dev/null
+      - name: Summary
+        id: url
+        env:
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          domain=$(aws cloudfront get-distribution --id "$DISTRIBUTION" --query Distribution.DomainName --output text 2>/dev/null || true)
+          [ -n "$domain" ] && echo "url=https://${domain}" >> "$GITHUB_OUTPUT"
+          echo "Deployed \`${COMMIT}\` as task definition revision \`${{ steps.task.outputs.revision }}\`." >> "$GITHUB_STEP_SUMMARY"

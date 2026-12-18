@@ -68,3 +68,36 @@ output "cognito_issuer" {
 output "cognito_hosted_ui_url" {
   value = module.cognito.hosted_ui_url
 }
+
+output "control_plane_ecr_repository_url" {
+  value = module.control_plane_registry.repository_url
+}
+
+output "ui_url" {
+  description = "The UI, and the API under /api, when the control plane runs on AWS."
+  value       = one(module.frontend[*].url)
+}
+
+output "ui_bucket_name" {
+  value = one(module.frontend[*].bucket_name)
+}
+
+output "cloudfront_distribution_id" {
+  value = one(module.frontend[*].distribution_id)
+}
+
+output "control_plane_service_name" {
+  value = one(module.control_plane[*].service_name)
+}
+
+output "control_plane_task_family" {
+  value = one(module.control_plane[*].task_family)
+}
+
+output "control_plane_log_group_name" {
+  value = one(module.control_plane[*].log_group_name)
+}
+
+output "github_deploy_role_arn" {
+  value = one(module.github_oidc[*].deploy_role_arn)
+}

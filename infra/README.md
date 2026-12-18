@@ -1,6 +1,6 @@
 # Mini-PaaS shared AWS infrastructure
 
-This Terraform configuration creates the shared Phase 1 platform foundation:
+This Terraform configuration creates the shared platform foundation (Phase 1) and, optionally, runs the control plane itself on AWS ([Phase 2](#control-plane-on-aws-phase-2)):
 
 - VPC with two public subnets
 - Internet Gateway and public routing
@@ -8,6 +8,7 @@ This Terraform configuration creates the shared Phase 1 platform foundation:
 - ECS Fargate cluster and a shared CloudWatch Logs group for tenant containers (7-day retention)
 - ECR repository for tenant images
 - ECS execution and control-plane IAM roles
+- Cognito user pool, groups and the UI's app client
 - AWS Budget notification
 
 It deliberately does not create tenant ECS services, task definitions, target groups, or listener rules. Those resources belong to the reconciler and will be created through the AWS SDK.
@@ -125,6 +126,74 @@ region         = eu-north-1
 ```
 
 and start the control plane with `$env:AWS_PROFILE = "mini-paas-control-plane"`.
+
+## Control plane on AWS (Phase 2)
+
+Off by default: until `control_plane_image_tag` is set, the control plane runs on a laptop and only its (empty) ECR repository exists. Setting it adds:
+
+| Module | What |
+| --- | --- |
+| `rds` | PostgreSQL 16 (`db.t4g.micro`, 20 GB gp3, encrypted, TLS only, private). RDS creates and rotates the master password in Secrets Manager; it never appears in Terraform or the task definition. Deletion protection on, final snapshot always taken. |
+| `control-plane` | ECS Fargate service (0.5 vCPU, 1 GB) running the control-plane image with the `control-plane` IAM role from the `iam` module, a read-only root filesystem and a non-root user. API on 8080 behind the ALB; actuator (health, Prometheus) on 9090, which no listener forwards. ECS circuit breaker with automatic rollback. |
+| `frontend` | Private S3 bucket and a CloudFront distribution: `/` serves the UI, `/api/*` goes to the ALB with a secret origin header and the `/api` prefix stripped. The control plane's listener rule matches only that header, so the API is not reachable on the ALB directly. `config.json` (Cognito, Grafana URL) is written by Terraform. |
+| `github-oidc` | A second role, `<name>-github-deploy`, that only jobs in the GitHub environment `production` can assume, allowed to push this image, register task definitions, update this one service, upload the UI and invalidate CloudFront. |
+
+CloudFront's URL is added to the Cognito app client's callback and sign-out URLs automatically.
+
+### First deployment
+
+```powershell
+cd infra\environments\dev
+terraform apply                                   # creates the control-plane ECR repository (free while empty)
+$repo = terraform output -raw control_plane_ecr_repository_url
+$tag  = git rev-parse HEAD
+aws ecr get-login-password | docker login --username AWS --password-stdin $repo.Split('/')[0]
+docker build -t "${repo}:${tag}" ..\..\..\warmup
+docker push "${repo}:${tag}"
+terraform apply -var "control_plane_image_tag=$tag"   # or set it in terraform.tfvars; RDS takes about 10 minutes
+```
+
+Then publish the UI once (CD does it afterwards) and add users as described in [Users and teams](#users-and-teams-cognito):
+
+```powershell
+cd ..\..\..\ui; npm ci; npm run build
+aws s3 sync dist "s3://$(terraform -chdir=..\infra\environments\dev output -raw ui_bucket_name)" --exclude config.json
+terraform -chdir=..\infra\environments\dev output ui_url
+```
+
+Flyway creates the schema when the control plane first starts. Its logs are in the log group `terraform output control_plane_log_group_name`.
+
+### Continuous deployment
+
+`.github/workflows/cd.yml` runs after CI succeeds on `main`, or by hand. Its first job builds the image, scans it with Trivy (fixable HIGH and CRITICAL findings fail it) and builds the UI, without any AWS access. The second job runs in the GitHub environment `production`: give that environment required reviewers and nothing is deployed until someone approves. It then pushes the image tagged with the commit, registers a new revision of the task definition with only the image changed, waits for the service to be stable (failing if the circuit breaker rolled back), uploads the UI and invalidates `index.html`.
+
+Repository variables it needs, all from `terraform output`: `AWS_DEPLOY_ROLE_ARN` (`github_deploy_role_arn`), `CONTROL_PLANE_ECR_REPOSITORY`, `ECS_CLUSTER` (`ecs_cluster_name`), `CONTROL_PLANE_SERVICE`, `CONTROL_PLANE_TASK_FAMILY`, `UI_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`. Also set `CONTROL_PLANE_IMAGE_TAG` to the tag in `terraform.tfvars`, so the CI plan matches.
+
+Terraform owns the task definition's settings and CD owns its image: the service ignores task definition changes made by Terraform, and the next CD run carries them out, because it starts from the latest revision.
+
+### Teardown
+
+The database is protected twice (spec rule 13): deletion protection must be turned off first, and deleting always takes a final snapshot.
+
+```powershell
+terraform apply -var "control_plane_image_tag=$tag" -var "database_deletion_protection=false"
+terraform destroy -var "control_plane_image_tag=$tag" -var "database_deletion_protection=false"
+```
+
+The final snapshot `<name>-final` stays, and costs a few cents a month. Delete it only once you are sure: a second teardown needs that name free. Delete the images in the two ECR repositories first, or `destroy` stops at them.
+
+### Monthly cost of the always-on additions (eu-north-1, on-demand)
+
+| Item | About |
+| --- | --- |
+| RDS `db.t4g.micro` single-AZ + 20 GB gp3 | $15 |
+| Fargate task, 0.5 vCPU / 1 GB, always on | $17 |
+| Public IPv4 address of the task | $4 |
+| Secrets Manager (database secret) | $0.40 |
+| CloudFront, S3, ECR, CloudWatch Logs at demo traffic | under $1 (CloudFront free tier) |
+| **Total, on top of the Phase 1 foundation** | **about $37** |
+
+Multi-AZ RDS, a second task or a NAT gateway each roughly double their line. Stopping the service (`desired_count = 0`) leaves about $20, mostly the database.
 
 ## Cost and network tradeoff
 

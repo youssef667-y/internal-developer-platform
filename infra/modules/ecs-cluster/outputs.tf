@@ -13,3 +13,7 @@ output "services_log_group_name" {
 output "services_log_group_arn" {
   value = aws_cloudwatch_log_group.services.arn
 }
+
+output "cluster_arn" {
+  value = aws_ecs_cluster.this.arn
+}

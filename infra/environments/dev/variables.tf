@@ -70,3 +70,41 @@ variable "allow_cli_password_auth" {
   description = "Allow fetching a token from a terminal with USER_PASSWORD_AUTH (demos and scripts)."
   default     = true
 }
+
+# --- Control plane on AWS (Phase 2) ---------------------------------------------------------------
+
+variable "control_plane_image_tag" {
+  type        = string
+  description = <<-EOT
+    Tag of a control plane image already pushed to the control-plane ECR repository. Setting it
+    creates the database, the control plane service and the CloudFront distribution for the UI
+    (about $35 a month, see infra/README.md). Null: the control plane runs on a laptop instead.
+    After the first apply, the CD workflow deploys new images; this value only matters again if
+    the service is recreated.
+  EOT
+  default     = null
+}
+
+variable "database_deletion_protection" {
+  type        = bool
+  description = "Refuse to delete the control plane's database. Set to false and apply before destroying; a final snapshot is always taken."
+  default     = true
+}
+
+variable "base_domain" {
+  type        = string
+  description = "Optional domain whose subdomains route to tenant services (PROVIDER_ECS_BASE_DOMAIN)."
+  default     = ""
+}
+
+variable "allowed_images" {
+  type        = list(string)
+  description = "Registries (ending in /) or repositories tenants may deploy from, besides the platform's own ECR repository."
+  default     = ["docker.io/library/", "public.ecr.aws/"]
+}
+
+variable "grafana_url" {
+  type        = string
+  description = "Grafana's URL, for the UI's Metrics button. Null hides the button."
+  default     = null
+}

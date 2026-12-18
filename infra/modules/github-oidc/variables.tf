@@ -22,3 +22,15 @@ variable "tags" {
   type    = map(string)
   default = {}
 }
+
+variable "deploy" {
+  type = object({
+    ecr_repository_arn          = string
+    ecs_service_arn             = string
+    task_role_arns              = list(string)
+    ui_bucket_arn               = string
+    cloudfront_distribution_arn = string
+  })
+  description = "What the gated CD workflow may deploy to. Null: no deploy role."
+  default     = null
+}

@@ -4,6 +4,14 @@ locals {
     environment = var.environment
     managed-by  = "terraform"
   }
+
+  name = "${var.project_name}-${var.environment}"
+
+  # The control plane runs on AWS once an image tag is set (Phase 2). Until then it runs on a
+  # laptop (Phase 1), and none of the resources below that cost money exist.
+  aws_control_plane = var.control_plane_image_tag != null && var.control_plane_image_tag != ""
+
+  ui_urls = concat(var.ui_urls, local.aws_control_plane ? [module.frontend[0].url] : [])
 }
 
 module "network" {
@@ -45,6 +53,8 @@ module "iam" {
   name                                 = "${var.project_name}-${var.environment}"
   control_plane_trusted_principal_arns = var.control_plane_trusted_principal_arns
   services_log_group_arn               = module.ecs_cluster.services_log_group_arn
+  cluster_name                         = module.ecs_cluster.cluster_name
+  listener_arn                         = module.alb.listener_arn
   tags                                 = local.common_tags
 }
 
@@ -52,8 +62,8 @@ module "cognito" {
   source = "../../modules/cognito"
 
   name                    = "${var.project_name}-${var.environment}"
-  callback_urls           = var.ui_urls
-  logout_urls             = var.ui_urls
+  callback_urls           = local.ui_urls
+  logout_urls             = local.ui_urls
   tenants                 = var.tenants
   allow_cli_password_auth = var.allow_cli_password_auth
   tags                    = local.common_tags
@@ -77,4 +87,113 @@ module "github_oidc" {
   github_repository = var.github_repository
   state_bucket_name = var.state_bucket_name
   tags              = local.common_tags
+
+  deploy = local.aws_control_plane ? {
+    ecr_repository_arn          = module.control_plane_registry.repository_arn
+    ecs_service_arn             = module.control_plane[0].service_arn
+    task_role_arns              = [module.iam.control_plane_role_arn, module.control_plane[0].execution_role_arn]
+    ui_bucket_arn               = module.frontend[0].bucket_arn
+    cloudfront_distribution_arn = module.frontend[0].distribution_arn
+  } : null
+}
+
+# --- Control plane on AWS (Phase 2) ---------------------------------------------------------------
+
+# Exists from the start, empty and free, so the first image can be pushed before the service
+# that runs it is created (see infra/README.md).
+module "control_plane_registry" {
+  source = "../../modules/ecr"
+
+  name = "${local.name}-control-plane"
+  tags = local.common_tags
+}
+
+module "database" {
+  source = "../../modules/rds"
+  count  = local.aws_control_plane ? 1 : 0
+
+  name                      = local.name
+  vpc_id                    = module.network.vpc_id
+  subnet_ids                = module.network.public_subnet_ids
+  client_security_group_ids = [module.control_plane[0].security_group_id]
+  deletion_protection       = var.database_deletion_protection
+  tags                      = local.common_tags
+}
+
+# CloudFront sends this value to the ALB, and only requests carrying it reach the control plane.
+# Generated once by Secrets Manager and then kept: terraform_data ignores later values.
+data "aws_secretsmanager_random_password" "origin_header" {
+  count = local.aws_control_plane ? 1 : 0
+
+  password_length     = 48
+  exclude_punctuation = true
+}
+
+resource "terraform_data" "origin_header" {
+  count = local.aws_control_plane ? 1 : 0
+
+  input = data.aws_secretsmanager_random_password.origin_header[0].random_password
+
+  lifecycle {
+    ignore_changes = [input]
+  }
+}
+
+module "control_plane" {
+  source = "../../modules/control-plane"
+  count  = local.aws_control_plane ? 1 : 0
+
+  name                  = local.name
+  vpc_id                = module.network.vpc_id
+  subnet_ids            = module.network.public_subnet_ids
+  cluster_arn           = module.ecs_cluster.cluster_arn
+  alb_security_group_id = module.network.alb_security_group_id
+  listener_arn          = module.alb.listener_arn
+  image                 = "${module.control_plane_registry.repository_url}:${var.control_plane_image_tag}"
+  task_role_arn         = module.iam.control_plane_role_arn
+  origin_header_value   = terraform_data.origin_header[0].output
+
+  database = {
+    address    = module.database[0].address
+    port       = module.database[0].port
+    name       = module.database[0].database_name
+    secret_arn = module.database[0].master_user_secret_arn
+  }
+  secret_arns = [module.database[0].master_user_secret_arn]
+
+  cognito_issuer    = module.cognito.issuer
+  cognito_client_id = module.cognito.ui_client_id
+
+  # The same settings a laptop control plane uses (warmup/README.md), for tenant services.
+  environment = merge({
+    PROVIDER_TYPE                   = "ecs"
+    PROVIDER_ECS_REGION             = var.aws_region
+    PROVIDER_ECS_CLUSTER            = module.ecs_cluster.cluster_name
+    PROVIDER_ECS_SUBNETS            = join(",", module.network.public_subnet_ids)
+    PROVIDER_ECS_SECURITY_GROUPS    = module.network.task_security_group_id
+    PROVIDER_ECS_EXECUTION_ROLE_ARN = module.iam.execution_role_arn
+    PROVIDER_ECS_LOG_GROUP          = module.ecs_cluster.services_log_group_name
+    PROVIDER_ECS_VPC_ID             = module.network.vpc_id
+    PROVIDER_ECS_LISTENER_ARN       = module.alb.listener_arn
+    AUTH_ALLOWED_ORIGINS            = module.frontend[0].url
+    RECONCILER_SCHEDULING_ENABLED   = "true"
+    PLATFORM_IMAGES_ALLOWED         = join(",", concat([module.ecr.repository_url], var.allowed_images))
+    }, var.base_domain == "" ? {} : {
+    PROVIDER_ECS_BASE_DOMAIN = var.base_domain
+  })
+
+  tags = local.common_tags
+}
+
+module "frontend" {
+  source = "../../modules/frontend"
+  count  = local.aws_control_plane ? 1 : 0
+
+  name                = local.name
+  alb_dns_name        = module.alb.alb_dns_name
+  origin_header_value = terraform_data.origin_header[0].output
+  cognito_domain      = module.cognito.hosted_ui_url
+  cognito_client_id   = module.cognito.ui_client_id
+  grafana_url         = var.grafana_url
+  tags                = local.common_tags
 }

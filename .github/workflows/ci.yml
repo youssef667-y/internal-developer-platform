@@ -142,6 +142,8 @@ jobs:
     env:
       AWS_REGION: ${{ vars.AWS_REGION || 'eu-north-1' }}
       TF_VAR_budget_notification_email: ${{ secrets.BUDGET_NOTIFICATION_EMAIL }}
+      # Same value as in terraform.tfvars, or the plan would show the AWS control plane going away.
+      TF_VAR_control_plane_image_tag: ${{ vars.CONTROL_PLANE_IMAGE_TAG }}
     defaults:
       run:
         working-directory: infra/environments/dev

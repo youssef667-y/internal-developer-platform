@@ -16,3 +16,13 @@ variable "services_log_group_arn" {
   type        = string
   description = "Log group the tenant services write to; the control plane reads it for the logs endpoint."
 }
+
+variable "cluster_name" {
+  type        = string
+  description = "ECS cluster of the tenant services; the control plane may only manage paas-* services in it."
+}
+
+variable "listener_arn" {
+  type        = string
+  description = "The platform listener; the control plane may add rules to it and change only the rules it tagged."
+}
