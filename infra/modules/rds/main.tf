@@ -36,9 +36,12 @@ resource "aws_db_parameter_group" "this" {
   family = "postgres16"
 
   # Clients must use TLS.
+  # RDS applies this one at the next reboot (it is already 1 by default on PostgreSQL 16); saying so
+  # keeps every plan from showing a change.
   parameter {
-    name  = "rds.force_ssl"
-    value = "1"
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "pending-reboot"
   }
 
   # Statements slower than a second end up in the exported PostgreSQL log.
