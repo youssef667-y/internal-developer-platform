@@ -4,13 +4,15 @@ A small **internal developer platform**: "Heroku on AWS" for the teams of one co
 
 The core is a **Spring Boot control plane built around a reconciliation loop** (the Kubernetes controller pattern). The API only records *desired state*. A reconciler continuously drives *actual AWS state* towards it, with leases, fencing tokens, idempotent steps, rollout tracking and drift correction.
 
-> **Status: Phase 1 complete.** The control plane runs on a laptop against a sandbox AWS account. It has no authentication (one fixed development tenant), no real users and no production traffic. Everything below was demonstrated in the sandbox, and nothing more is claimed.
+> **Status: Phase 2 complete (the CV stop point of the spec).** Teams sign in with Cognito, see only their own services, and deploy, configure, roll back, read logs and open per-service Grafana dashboards from a React UI. The control plane itself runs on ECS with RDS ([demonstrated](#phase-2-the-control-plane-on-aws)). Two parts are written and checked but not yet run: the CloudFront front door, because the sandbox account cannot create distributions until AWS Support verifies it, and the GitHub Actions workflows (CI, and CD behind an approval), because the repository is not on GitHub yet. It is a sandbox: one AWS account, no real users, no production traffic. Everything listed as demonstrated was run, and nothing more is claimed.
 
 ## Contents
 
 - [Architecture](#architecture)
+- [What a team can do](#what-a-team-can-do)
 - [The reconciler, step by step](#the-reconciler-step-by-step)
 - [Failure scenarios demonstrated on AWS](#failure-scenarios-demonstrated-on-aws)
+- [Observability](#observability)
 - [Running it](#running-it)
 - [Testing and CI](#testing-and-ci)
 - [Cost](#cost)
@@ -22,45 +24,77 @@ The core is a **Spring Boot control plane built around a reconciliation loop** (
 
 ```mermaid
 flowchart LR
-    db[("PostgreSQL<br/>services, revisions,<br/>deployments")]
+    user["Team member<br/>(browser)"] -->|HTTPS| cf["CloudFront"]
+    user -.->|sign in, PKCE| cognito["Cognito<br/>roles + tenant groups"]
+    cf -->|"/"| s3[("S3<br/>React UI")]
+    cf -->|"/api/*<br/>+ origin secret"| alb
 
-    subgraph cp["Control plane (Spring Boot, laptop in Phase 1)"]
-        api["api<br/>REST, validation,<br/>conditions"]
-        rec["reconciler<br/>pending pass every 5s<br/>full resync every 60s"]
-        prov["provider<br/>ComputeProvider"]
-        api -->|"desired state<br/>(revision, deployment,<br/>generation + 1)"| db
-        rec <-->|"lease, read desired,<br/>record observed"| db
-        rec --> prov
-    end
-
-    dev["Developer<br/>(curl / UI later)"] -->|"POST /services<br/>POST /services/{id}/deploy"| api
-
-    subgraph aws["AWS sandbox account (eu-north-1)"]
-        alb["Shared ALB<br/>host-header rules<br/>{service}-{tenant}.paas.local"]
+    subgraph aws["AWS account (eu-north-1)"]
+        alb["Shared ALB"]
         subgraph ecs["ECS Fargate cluster"]
-            svc1["paas-…-hello<br/>tasks"]
+            cp["Control plane<br/>api · reconciler · providers"]
+            svc1["paas-…-shop-api<br/>tasks"]
             svc2["paas-…-web<br/>tasks"]
         end
-        ecr["ECR"]
-        logs["CloudWatch Logs"]
-        alb --> svc1
+        rds[("RDS PostgreSQL<br/>desired state,<br/>revisions, deployments,<br/>audit log")]
+        sm["Secrets Manager<br/>tenant secrets"]
+        cwl["CloudWatch Logs"]
+        alb -->|"rule: origin header"| cp
+        alb -->|"host-header rules"| svc1
         alb --> svc2
-        ecr -.->|image pull| ecs
-        ecs -.-> logs
+        cp <--> rds
+        cp -->|"AWS SDK v2<br/>(control-plane role)"| ecs
+        cp --> sm
+        cp -->|FilterLogEvents| cwl
+        sm -.->|injected at start| svc1
+        svc1 -.-> cwl
     end
 
-    prov -->|"AWS SDK v2<br/>(ECS, ELBv2)"| aws
-    users["Clients"] -->|HTTP| alb
-
-    tf["Terraform<br/>VPC, ALB, cluster, ECR,<br/>IAM, budget, OIDC role"] -.->|platform infra only| aws
-    gha["GitHub Actions<br/>build, tests, fmt, tflint,<br/>Checkov, Gitleaks"] -.->|"OIDC, read-only<br/>terraform plan"| aws
+    clients["Clients"] -->|HTTP| alb
+    cp -->|"dashboards,<br/>tenant folders"| grafana["Grafana"]
+    prom["Prometheus<br/>+ Alertmanager + YACE"] -->|scrape :9090| cp
+    prom --> grafana
+    gha["GitHub Actions"] -.->|"OIDC: read-only plan;<br/>deploy role after approval"| aws
 ```
 
-- **Gradle modules** (in [`warmup/`](warmup/)): `api` (REST, DTOs, validation, conditions), `domain` (entities, repositories, the deployment state machine), `reconciler` (the controller loop), `provider` (`ComputeProvider`, `EcsComputeProvider`, `FakeComputeProvider`).
-- **Data plane:** one ECS Fargate cluster and one ALB shared by all tenant services. Each service gets a task definition family, an ECS service, a target group and a host-header listener rule, all created by the reconciler through the AWS SDK, never by Terraform ([ADR 0008](docs/adr/0008-sdk-reconciler-over-terraform-per-service.md)). Everything it creates is tagged `managed-by=paas`, `tenant`, `service`, and ownership is checked before anything is changed.
-- **Platform infrastructure** is Terraform in [`infra/`](infra/): VPC with public subnets and no NAT ([ADR 0006](docs/adr/0006-public-subnets-without-nat.md)), ALB, cluster, ECR, IAM roles, a budget alarm, and an optional GitHub OIDC role.
+- **Gradle modules** (in [`warmup/`](warmup/)):
+  - `api`: REST, security, DTOs, validation, conditions, audit log.
+  - `domain`: entities, repositories, the deployment state machine.
+  - `reconciler`: the controller loop, metrics, dashboard sync.
+  - `provider`: the interfaces `ComputeProvider`, `SecretStore`, `LogSource` and `DashboardProvider`, with AWS, Grafana and in-memory implementations.
+  - The API never calls AWS itself.
+- **Data plane:** one ECS Fargate cluster and one ALB shared by all tenant services.
+  - Each service gets a task definition family, an ECS service, a target group and a host-header listener rule.
+  - The reconciler creates them through the AWS SDK, never Terraform ([ADR 0008](docs/adr/0008-sdk-reconciler-over-terraform-per-service.md)).
+  - Everything it creates is tagged `managed-by=paas`, `tenant` and `service`. Ownership is checked in code before anything is changed, and IAM enforces the same rule.
+- **Control plane on AWS** ([ADR 0020](docs/adr/0020-control-plane-on-aws-and-gated-cd.md)):
+  - a Fargate service in the same cluster, with RDS PostgreSQL;
+  - the UI on S3 behind CloudFront, which also proxies `/api/*`;
+  - CD through GitHub Actions, with an approval gate enforced by IAM.
+- **Platform infrastructure** is Terraform in [`infra/`](infra/):
+  - VPC with public subnets and no NAT ([ADR 0006](docs/adr/0006-public-subnets-without-nat.md)), ALB, cluster, ECR;
+  - IAM roles, Cognito, RDS, CloudFront;
+  - a budget alarm, and GitHub OIDC roles.
 
-The domain follows the spec: a **service** points at an immutable **revision** (image, CPU, memory, port, health check, env). Each deploy creates a revision and a **deployment** (`PENDING → IN_PROGRESS → SUCCEEDED | FAILED`) and bumps the service's `generation`. The reconciler sets `observed_generation` once AWS has caught up.
+The domain follows the spec:
+
+- A **service** points at an immutable **revision**: image, CPU, memory, port, health check, environment variables, and references to secrets.
+- Each change creates a revision and a **deployment** (`PENDING → IN_PROGRESS → SUCCEEDED | FAILED`) and bumps the service's `generation`. The reconciler sets `observed_generation` once AWS has caught up.
+- A **rollback** is an ordinary deployment of an older revision ([ADR 0016](docs/adr/0016-rollback-as-a-deployment.md)).
+
+## What a team can do
+
+All of it through the UI ([`ui/`](ui/)) or the REST API (OpenAPI at `/swagger-ui.html`):
+
+| | How it works |
+| --- | --- |
+| **Sign in** | Cognito hosted UI, authorization code with PKCE. Roles `viewer` < `developer` < `admin` and the tenant come from Cognito groups (`tenant-<team>`). Every query is scoped to the caller's tenant in one place; another team's service is simply "not found". ([ADR 0018](docs/adr/0018-cognito-auth-and-tenant-isolation.md)) |
+| **Register and deploy** | Image, size, port, health check, replicas. Images must come from the platform's ECR repository or a trusted registry. Status, conditions and a deployment timeline update live. |
+| **Environment variables and secrets** | Variables live in the revision. Secret values go straight to Secrets Manager, pinned by version, and are never stored in PostgreSQL or shown again ([ADR 0017](docs/adr/0017-secrets-in-secrets-manager.md)). Each change is a deployment. |
+| **Roll back** | One click to the previous good revision, or to any listed revision; rolling back twice undoes the first rollback. |
+| **Logs** | Container output from CloudWatch Logs, filtered by time and pattern. |
+| **Metrics** | Opens the service's own Grafana dashboard, in a folder only the team can see ([ADR 0019](docs/adr/0019-observability-and-tenant-dashboards.md)). |
+| **Activity** | An append-only audit log: who changed what, and what the reconciler concluded. |
 
 ## The reconciler, step by step
 
@@ -103,6 +137,8 @@ The API reports Kubernetes-style **conditions** (`Progressing`, `Available`, `De
 
 ## Failure scenarios demonstrated on AWS
 
+### Phase 1: the reconciler against real ECS
+
 All in the sandbox account (eu-north-1), with the samples in [`samples/`](samples/) and `nginx` images, while `curl` probed the ALB every 15 seconds. The script to reproduce them is [docs/runbooks/demo.md](docs/runbooks/demo.md).
 
 | Scenario | What happened |
@@ -118,64 +154,147 @@ All in the sandbox account (eu-north-1), with the samples in [`samples/`](sample
 
 The circuit breaker durations are ECS's own (its failure threshold is set by AWS), not the platform's.
 
+### Phase 2: the control plane on AWS
+
+On 2026-12-18 in the same account: the control plane on Fargate with RDS, and two Cognito users: `alice` (`developer`, team `dev`) and `bob` (`admin`, team `other`). The account cannot create CloudFront distributions until AWS Support verifies it, so this ran with `cloudfront_enabled = false`: the UI ran locally and reached the API on the ALB with the origin header ([runbook](docs/runbooks/phase2-demo.md#b-on-aws)). The browser steps were driven by Playwright through the real Cognito hosted UI; the API steps by a script with Cognito tokens.
+
+| Scenario | What happened |
+|---|---|
+| **First deployment of the control plane** | It failed, and the failure was contained. Tomcat could not create its work directory: under a read-only root filesystem, Fargate mounts the `/tmp` volume owned by root with mode 0755, and the process runs as a non-root user. The ECS circuit breaker stopped the rollout after about 4 minutes. Fixed by declaring `/tmp` a `VOLUME` in the image, so Fargate keeps the image's mode (1777). |
+| **Control plane start** | Flyway applied V1–V8 to RDS PostgreSQL 16 over TLS in 1.4 s. Spring Boot was ready in 68 s on 0.5 vCPU, and the ALB target was healthy about 2 minutes after the rollout began. |
+| **Front door** | Without the origin header, or with a wrong one, the ALB answers 404. With it but without a token, the API answers 401. |
+| **Sign in, roles, teams** | The hosted UI sign-in lands in the UI as alice, team `dev`, role `developer`. `/me` reports each user's name, team and role from their Cognito groups. A developer deleting a service gets 403. |
+| **The whole flow in the UI** | Create a service from `public.ecr.aws/nginx/nginx:1.27`: running in under a minute. Then deploy `nginx:1.28` (revision 2), set `FEATURE_FLAG` (revision 3), and roll back to revision 1. Each rollout took about 3 minutes on Fargate. *Activity* showed every step with its author, and *Logs* showed nginx's output from CloudWatch Logs. |
+| **The same through the API** | `RUNNING` 80 s after `POST /services`, and HTTP 200 through the ALB with the service's `Host` header. The deploy, environment-and-secret and rollback steps each converged in 150–160 s. After the rollback, revision 1 was both desired and live. |
+| **Changes faster than rollouts** | A deploy, a configuration change and a rollback were requested within seconds of each other. The two unfinished deployments were marked failed ("Superseded by … before it finished") and never pushed; the rollback converged at once. |
+| **Image allowlist** | `evil.example.com/miner:1` was refused with `IMAGE_NOT_ALLOWED`. |
+| **Tenant isolation** | bob asked for alice's service, its environment, logs and audit log, and tried to deploy it: 404 each time, 5 of 5. bob's service list was empty. |
+| **Audit** | Every change was recorded with the user's name (`alice`), and every outcome as `reconciler`. The secret's value appeared nowhere. |
+| **Stop the control plane mid-deploy** | `aws ecs stop-task` on the control plane's only task, 3 s after a tenant deployment went `IN_PROGRESS`. ECS started a replacement and the API answered again after 94 s. The new instance took over the rollout and marked it `SUCCEEDED` 166 s after the stop. Exactly one new task definition was registered for the revision. |
+
+Not demonstrated yet: CloudFront and the S3-hosted UI (blocked on the account verification), the GitHub Actions workflows (the repository is not on GitHub), and Grafana on AWS (monitoring runs locally).
+
+![A service on AWS after a rollback](docs/images/ui-overview-aws.png)
+
+![Its activity](docs/images/ui-activity-aws.png)
+
+## Observability
+
+Prometheus scrapes the control plane's Micrometer metrics, and YACE turns AWS's CloudWatch metrics for the ALB and ECS into Prometheus series labelled by the `tenant` and `service` tags. Grafana is the only dashboard users see ([ADR 0019](docs/adr/0019-observability-and-tenant-dashboards.md), [`monitoring/`](monitoring/)).
+
+- **Platform dashboard** (operators): reconciler queue depth, stalled deployments, services backing off, pass and reconcile durations, deployment outcomes and time to converge, AWS failures with throttling told apart, API traffic and latency, JVM and database pool.
+- **Per-service dashboards**, created through the Grafana HTTP API when a service is first deployed and deleted with it: requests, 5xx, latency and unhealthy targets from the ALB; CPU and memory from ECS; running against desired tasks; deployments as annotations.
+- **Tenant isolation in Grafana:** one folder per tenant, viewable only by the team `tenant-<name>`. Tested against a real Grafana in Testcontainers: tenant A cannot open, search or edit tenant B's dashboards or folder.
+- **Alerts** on the platform's own health, with promtool unit tests in CI: control plane down, error rate, reconciler stalled, deployments stalled, deployment failure rate, AWS errors, AWS throttling.
+
+![Platform dashboard](docs/images/grafana-platform.png)
+
 ## Running it
 
-**Locally, no AWS needed.** The fake provider simulates ECS:
+**Locally, no AWS needed.** The fake provider simulates ECS, and dev mode signs every local request in as the admin of tenant `dev`:
 
 ```powershell
 cd warmup
-docker compose up -d          # PostgreSQL 16 on port 5433
-.\gradlew.bat test            # needs Docker: integration tests use Testcontainers
-.\gradlew.bat :api:bootRun    # http://localhost:8080, provider.type=fake by default
+docker compose up -d                    # PostgreSQL 16 on port 5433
+.\gradlew.bat test                      # needs Docker: integration tests use Testcontainers
+.\gradlew.bat :api:bootRun              # http://localhost:8080, provider.type=fake
+cd ..\ui; npm ci; npm run dev           # http://localhost:5173
+docker compose -f ..\monitoring\docker-compose.yml up -d   # optional: Prometheus, Alertmanager, Grafana
 ```
 
-Then create a service, deploy a new revision and watch it converge. API examples are in [`warmup/README.md`](warmup/README.md#service-api).
+The whole Phase 2 flow, locally and on AWS, is scripted in [docs/runbooks/phase2-demo.md](docs/runbooks/phase2-demo.md). API examples are in [`warmup/README.md`](warmup/README.md#service-api).
 
-**Against AWS:**
+**On AWS:**
 
-1. Create the platform infrastructure with Terraform: [`infra/README.md`](infra/README.md). Set the budget alarm email in the untracked `terraform.tfvars`.
-2. Push the samples to the ECR repository: [`samples/README.md`](samples/README.md).
-3. Run the control plane with `PROVIDER_TYPE=ecs` and the Terraform outputs: [`warmup/README.md`](warmup/README.md#running-against-aws-ecs).
+1. Create the platform infrastructure with Terraform: [`infra/README.md`](infra/README.md).
+2. Push a control plane image and set `control_plane_image_tag`. This adds RDS, the control plane service and CloudFront: [infra/README.md](infra/README.md#control-plane-on-aws-phase-2). A new AWS account cannot create CloudFront distributions until AWS Support verifies it; until then `cloudfront_enabled = false` runs the control plane behind the ALB alone, and the UI runs locally.
+3. Invite users into Cognito groups and open the CloudFront URL.
+4. From then on, the [CD workflow](.github/workflows/cd.yml) deploys each commit on `main` after an approval.
 
-**Tear down** in this order: delete every service through the API and wait for `DELETED`; stop the control plane; empty the ECR repository; `terraform destroy`. Terraform does not know about the resources the reconciler created, so a cluster that still has services cannot be destroyed.
+A control plane on a laptop against AWS still works, as in Phase 1: [`warmup/README.md`](warmup/README.md#running-against-aws-ecs).
+
+**Tear down:**
+
+1. Delete every service (as an admin of its team) and wait for `DELETED`.
+2. Turn off the database's deletion protection, then run `terraform destroy`. A final snapshot is always kept.
+
+The reconciler's resources are unknown to Terraform, so a cluster that still has services cannot be destroyed. Details: [infra/README.md](infra/README.md#teardown).
 
 > The spec calls the control plane folder `control-plane/`. In this repository it is [`warmup/`](warmup/).
 
 ## Testing and CI
 
-- **Reconciler tests** (`ReconcilerEngineTests`, 20) run the real engine against `FakeComputeProvider` and a real PostgreSQL through **Testcontainers**. They cover rollouts, a broken image, a rollback while watching, a failed first deploy, backoff, a pass that cannot stall, lease takeover and fencing, a stale instance that must not recreate a service torn down meanwhile, a deploy during a reconcile, drift (including during a rollout), staged teardown, and two engines on 12 services in parallel with zero overlapping provider calls.
-- **Provider tests** (`EcsComputeProviderTest`, `AlbRouterTest`) run against stubbed SDK clients: idempotency, ownership checks, rollout-state mapping, a draining service, the teardown order, and listener rule priority races.
-- **API tests** (`ControlPlaneApplicationTests`): validation, error shapes, deployment history, conditions.
-- **End to end:** the scenarios above, against the sandbox.
+169 JUnit tests. The integration tests run against a real PostgreSQL through **Testcontainers**, and against a real Grafana for tenant isolation.
 
-There are 99 tests in total. [CI](.github/workflows/ci.yml) runs on every push and pull request:
+- **Reconciler** (`ReconcilerEngineTests`, 26): the real engine against `FakeComputeProvider`.
+  - Rollouts, a broken image, a rollback noticed while watching, a failed first deploy.
+  - Backoff, and a pass that cannot stall.
+  - Lease takeover and fencing, including a stale instance that must not recreate a service torn down meanwhile.
+  - Drift (including during a rollout), staged teardown.
+  - Two engines on 12 services in parallel with zero overlapping provider calls.
+  - Metrics, dashboards, and the reconciler's audit trail.
+- **Tenancy and security:**
+  - `AuthAndTenancyTests`: token validation, roles, and 14 cross-tenant attempts that must all answer 404.
+  - `AuditAndImagePolicyTests` and `ImagePolicyTest`: the audit log, its append-only trigger, the image allowlist.
+  - `GrafanaTenantIsolationTests`: folder permissions in a real Grafana 13.
+- **Features:** `RevisionsAndRollbackTests`, `EnvAndSecretsTests`, `ServiceLogsTests`, `MetricsEndpointTests`, `ControlPlaneApplicationTests` (validation, error shapes, deployment history, conditions).
+- **Providers:** `EcsComputeProviderTest`, `AlbRouterTest`, `SecretsManagerSecretStoreTest` and `CloudWatchLogSourceTest`, against stubbed SDK clients (idempotency, ownership checks, rollout states, teardown order, rule priority races).
+- **End to end:** the [failure scenarios](#failure-scenarios-demonstrated-on-aws) above, against the sandbox.
 
-- Gradle build and all tests;
-- `terraform fmt` and `validate`;
-- tflint;
-- Checkov, with every skip justified next to its resource;
+[CI](.github/workflows/ci.yml) runs on every push and pull request:
+
+- the Gradle build and all tests;
+- a type check and build of the UI;
+- `promtool` (config and alert rule unit tests) and `amtool` checks;
+- `terraform fmt` and `validate`, tflint, and Checkov (every skip justified next to its resource);
 - Gitleaks over the whole history;
-- building and checking both sample images.
+- building and checking the sample images;
+- a read-only `terraform plan` through GitHub OIDC once configured.
 
-A `terraform plan` job assumes a read-only role through **GitHub OIDC** once the repository variables are set. No AWS keys are stored in GitHub.
+[CD](.github/workflows/cd.yml):
+
+1. Builds the image, scans it with Trivy, and builds the UI, all without AWS access.
+2. Waits for approval on the `production` environment.
+3. Rolls out the new image and the UI.
 
 ## Cost
 
-Phase 1 is designed to cost a few dollars in total: the control plane runs on a laptop, there is no NAT gateway and no RDS, and everything is destroyed after each session. While the sandbox is up:
+| Running | Monthly, always on (eu-north-1) |
+| --- | --- |
+| Phase 1 foundation: ALB, a couple of 0.25 vCPU tenant tasks, public IPv4 addresses | about $25 |
+| Phase 2 control plane: RDS `db.t4g.micro`, a 0.5 vCPU / 1 GB Fargate task, its IPv4 address, the database secret, CloudFront and S3 at demo traffic | about $37 more ([breakdown](infra/README.md#monthly-cost-of-the-always-on-additions-eu-north-1-on-demand)) |
+| Cognito (free tier), Secrets Manager per tenant secret ($0.40) | small |
 
-- The ALB is the fixed cost, about $0.6 a day.
-- Each 0.25 vCPU / 0.5 GB Fargate task costs about $0.3 a day.
-- Public IPv4 addresses cost $0.005 an hour each.
-
-A $10/month AWS Budget alarm is created with the infrastructure. If everything ran around the clock (ALB, a couple of tasks and later a small RDS for the control plane), the total would be roughly $40–60 a month. That is why the default is to destroy.
+The sandbox is destroyed after each session, so real spending stays at a few dollars. A budget alarm is created with the infrastructure. Main levers: no NAT gateway, Single-AZ RDS, one control plane task, and the control plane switch off by default (`control_plane_image_tag` unset). The monitoring stack runs locally in Docker.
 
 ## Security notes
 
-- **No user AWS credentials.** The control plane acts under its own role, and CI under a read-only OIDC role limited to this repository's `main` branch and pull requests ([ADR 0009](docs/adr/0009-internal-platform-no-user-credentials.md)).
-- **Network.** Tasks only accept traffic from the ALB security group; the ALB only egresses into the VPC; the default security group denies everything. Tasks sit in public subnets with public IPs to avoid NAT cost, a documented trade-off ([ADR 0006](docs/adr/0006-public-subnets-without-nat.md)).
-- **Ownership checks.** The provider refuses to modify AWS resources that are not tagged as its own, so a name collision cannot hijack someone else's resource.
-- **Secrets hygiene.** Gitleaks runs in CI and pre-commit. No account IDs, ARNs or emails are committed: Terraform variables and the backend configuration are git-ignored, and the examples use placeholders.
-- **Known gaps** (Phase 2): HTTP only (no domain or certificate yet), no authentication or per-tenant authorization, tenant secrets not supported yet, and some control-plane IAM actions on `Resource: "*"`. Each of these is listed as a Checkov skip with its reason. A threat model document is a Phase 2 deliverable.
+The full analysis, STRIDE by trust boundary, with the test that proves each mitigation and the remaining risks, is in the **[threat model](docs/threat-model.md)**. In short:
+
+- **No user AWS credentials.**
+  - The control plane acts under its own role, whose writes IAM limits to `paas-*` resources and rules tagged `managed-by=paas` ([ADR 0009](docs/adr/0009-internal-platform-no-user-credentials.md)).
+  - Tenant tasks have no AWS credentials at all.
+  - CI uses a read-only OIDC role. CD uses a deploy role that only the approved `production` environment can assume.
+- **Authentication and tenant isolation.**
+  - Cognito access tokens are fully validated.
+  - Roles are checked in one place.
+  - Every query is scoped to the caller's tenant; cross-tenant access answers 404.
+  - Grafana folders are per tenant.
+- **Secrets.** Values live only in Secrets Manager. They are never stored in PostgreSQL, logged, returned or audited.
+- **Audit.** An append-only log of every change and of what the reconciler concluded; the database refuses updates and deletes.
+- **Supply chain.**
+  - An image allowlist for tenants.
+  - Trivy on the control plane image, Dependabot, and Gitleaks in CI and pre-commit.
+  - No account IDs, ARNs or emails in the repository.
+- **Network.**
+  - Tasks accept traffic only from the ALB, and the database only from the control plane.
+  - The API is reachable only through CloudFront.
+  - Public subnets without NAT are a documented cost trade-off ([ADR 0006](docs/adr/0006-public-subnets-without-nat.md)).
+- **Known gaps** (see the threat model):
+  - No TLS on the ALB without a domain, so the CloudFront-to-ALB leg is plain HTTP.
+  - A shared execution role for tenant tasks.
+  - The audit trigger does not stop the database owner.
+  - No per-tenant quotas yet.
 
 ## Decisions (ADRs)
 
@@ -192,25 +311,31 @@ A $10/month AWS Budget alarm is created with the infrastructure. If everything r
 | [0010](docs/adr/0010-workload-types.md) | Where each kind of component runs |
 | [0014](docs/adr/0014-reconciler-leases-backoff-and-fencing.md) | Leases, backoff, fencing tokens, and lease renewal |
 | [0015](docs/adr/0015-deployment-tracking.md) | Deployment tracking, circuit breaker, rollback |
+| [0016](docs/adr/0016-rollback-as-a-deployment.md) | Rollback is an ordinary deployment of an older revision |
+| [0017](docs/adr/0017-secrets-in-secrets-manager.md) | Secrets in Secrets Manager, pinned by version, never in PostgreSQL |
+| [0018](docs/adr/0018-cognito-auth-and-tenant-isolation.md) | Cognito, roles from groups, tenant isolation in one place |
+| [0019](docs/adr/0019-observability-and-tenant-dashboards.md) | Prometheus and Grafana, per-service dashboards, tenant folders |
+| [0020](docs/adr/0020-control-plane-on-aws-and-gated-cd.md) | Control plane on ECS with RDS, UI on CloudFront, gated CD |
 
-ADR 0007 (monitoring) and 0011–0013 (database tenancy, CloudFront, migrations) belong to later phases.
+Numbers 0007 and 0011–0013 are unused: the spec reserved them for monitoring, now covered by 0019, and for Phase 3 topics (database add-on tenancy, static sites, migrations).
 
 ## Limitations and what I would do differently at scale
 
-Honest limitations of Phase 1:
+Honest limitations:
 
-- **Laptop control plane, one fixed tenant, no auth.** Phase 2 moves the control plane to ECS and adds Cognito.
-- **HTTP only, `*.paas.local` host names.** Reaching a service needs a `Host` header; HTTPS comes with a real domain.
-- **Drift recovery has downtime.** ECS will not recreate a service while the deleted one drains (about 3.5 min), so a service deleted by hand is down for roughly 4–5 minutes.
-- **Failure detection is as slow as the circuit breaker**: 5–17 minutes depending on the failure. The old revision serves throughout, but the deployment stays `IN_PROGRESS` until then. A platform-side deadline is a possible improvement.
-- **Leases rely on the instances' clocks agreeing**, and a process paused for longer than a lease between its renewal and its next AWS call could still act late (see the ADR 0014 amendment).
-- A `PENDING` deployment that keeps failing (for example, an invalid image reference) is retried with backoff indefinitely, until the next deploy supersedes it. Listing services computes conditions with one query per service.
-- No metrics, dashboards or alerts yet (Phase 2: Prometheus and Grafana).
+- **No domain, so no TLS on the ALB.** Tenant services are reached with a `Host` header, and the CloudFront-to-ALB leg is plain HTTP. This is the first thing to fix before real use.
+- **Monitoring runs locally** (docker compose), not on AWS. On AWS the Metrics button is hidden until a Grafana URL is configured.
+- **Grafana team membership is synced on demand** (OSS Grafana has no team sync).
+- **Drift recovery has downtime.** ECS will not recreate a service while the deleted one drains, so a service deleted by hand is down for 4–5 minutes.
+- **Failure detection is as slow as the ECS circuit breaker:** 5–17 minutes. The old revision serves throughout.
+- **Leases rely on clocks agreeing**, and a process paused between its lease renewal and its next AWS call could still act late (see the ADR 0014 amendment).
+- **No quotas or rate limits per tenant yet** (Phase 3).
+- **One AWS account, Single-AZ database, one control plane task.**
 
 At scale I would:
 
 - move to **EKS** once there are many teams or a need for Kubernetes-native tooling;
-- use **separate AWS accounts** per environment, with private subnets plus NAT or VPC endpoints, TLS and custom domains, and WAF;
-- centralise logs (Loki) and add per-service dashboards;
-- harden tenant isolation (per-service task roles with permission boundaries, quotas);
+- use **separate AWS accounts** for the platform and per environment, with private subnets plus NAT or VPC endpoints, TLS and custom domains, and WAF;
+- give each tenant its own execution role and permission boundaries, and enforce quotas;
+- run the monitoring stack on AWS with Grafana behind Cognito, add Loki for logs, and ship the audit log to immutable storage;
 - add a provider-side fence, such as a tag carrying the lease token, so that even a paused stale instance cannot act.
