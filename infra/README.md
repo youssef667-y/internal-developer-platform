@@ -57,14 +57,16 @@ The `cognito` module creates the user pool the platform signs in with, an app cl
 
 ```powershell
 $pool = terraform output -raw cognito_user_pool_id
-aws cognito-idp admin-create-user --user-pool-id $pool --username alice@example.com `
+aws cognito-idp admin-create-user --user-pool-id $pool --username alice `
   --user-attributes Name=email,Value=alice@example.com Name=email_verified,Value=true
-aws cognito-idp admin-add-user-to-group --user-pool-id $pool --username alice@example.com --group-name developer
-aws cognito-idp admin-add-user-to-group --user-pool-id $pool --username alice@example.com --group-name tenant-dev
-# For a demo, skip the emailed temporary password:
-aws cognito-idp admin-set-user-password --user-pool-id $pool --username alice@example.com `
+aws cognito-idp admin-add-user-to-group --user-pool-id $pool --username alice --group-name developer
+aws cognito-idp admin-add-user-to-group --user-pool-id $pool --username alice --group-name tenant-dev
+# For a demo, skip the emailed temporary password (and add --message-action SUPPRESS above):
+aws cognito-idp admin-set-user-password --user-pool-id $pool --username alice `
   --password "<a password of 12+ characters>" --permanent
 ```
+
+Users sign in with their user name or their email address. The user name is what the audit log and Grafana show.
 
 The user pool costs nothing at this scale (the free tier covers tens of thousands of monthly active users). `allow_cli_password_auth` (on in dev) lets scripts fetch a token with `aws cognito-idp initiate-auth --auth-flow USER_PASSWORD_AUTH`; turn it off where only the UI signs in.
 

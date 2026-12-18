@@ -18,12 +18,20 @@ locals {
   }
 }
 
+# Users have a short user name (alice), and may also sign in with their email address. The user
+# name is what access tokens carry, so it is what the audit log and Grafana show. With email as the
+# username attribute instead, Cognito would put a generated UUID there. Changing this replaces
+# the pool.
 resource "aws_cognito_user_pool" "this" {
   name                     = var.name
   auto_verified_attributes = ["email"]
-  username_attributes      = ["email"]
-  mfa_configuration        = "OPTIONAL"
-  deletion_protection      = var.deletion_protection ? "ACTIVE" : "INACTIVE"
+  alias_attributes         = ["email"]
+
+  username_configuration {
+    case_sensitive = false
+  }
+  mfa_configuration   = "OPTIONAL"
+  deletion_protection = var.deletion_protection ? "ACTIVE" : "INACTIVE"
 
   # An internal platform: users are invited by an operator, nobody signs themselves up.
   admin_create_user_config {

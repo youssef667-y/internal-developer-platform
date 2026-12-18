@@ -73,3 +73,12 @@ Every other request is anonymous and gets 401. Startup logs a warning. The AWS d
 - Access tokens cannot be revoked before they expire. Revocation applies to refresh tokens, which is why access tokens live only an hour.
 - Tests sign tokens with a key generated for the test run and run them through the production validators, so issuer, client, token type, expiry and signature are all exercised without a user pool.
 - Grafana tenant isolation (Phase 2, observability) is still to come and needs its own test.
+
+## Amendment (2026-12-18): user names instead of email as the username attribute
+
+The pool first used email as its username attribute. Cognito then sets each user's `username`, the
+claim in the access token, to a generated UUID, so the audit log (spec section 12) would have named
+actors like `3f2a…` and Grafana logins would have been UUIDs. The pool now has short user names,
+with email as a sign-in alias: users still sign in with their email address, and tokens, the audit
+log and Grafana say `alice`. The change replaces the user pool; it was made before any pool held
+real users.
