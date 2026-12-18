@@ -142,6 +142,11 @@ Off by default: until `control_plane_image_tag` is set, the control plane runs o
 
 CloudFront's URL is added to the Cognito app client's callback and sign-out URLs automatically.
 
+Two account restrictions can get in the way, and each has a setting:
+
+- **New AWS accounts cannot create CloudFront distributions** until AWS Support verifies them ("Your account must be verified before you can add new CloudFront resources"). Until then, set `cloudfront_enabled = false`. The control plane still runs, but its API answers only requests that carry the origin header, and the UI runs elsewhere, for example with `npm run dev`.
+- **Accounts on the AWS free plan** allow at most one day of automated RDS backups: set `database_backup_retention_days = 1`.
+
 ### First deployment
 
 ```powershell

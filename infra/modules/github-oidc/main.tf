@@ -202,25 +202,35 @@ data "aws_iam_policy_document" "deploy" {
     }
   }
 
-  statement {
-    sid       = "UploadUi"
-    effect    = "Allow"
-    actions   = ["s3:ListBucket"]
-    resources = [var.deploy.ui_bucket_arn]
+  # The UI statements exist only when the UI is hosted on AWS (S3 and CloudFront).
+  dynamic "statement" {
+    for_each = var.deploy.ui_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "UploadUi"
+      effect    = "Allow"
+      actions   = ["s3:ListBucket"]
+      resources = [var.deploy.ui_bucket_arn]
+    }
   }
 
-  statement {
-    sid       = "UploadUiObjects"
-    effect    = "Allow"
-    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-    resources = ["${var.deploy.ui_bucket_arn}/*"]
+  dynamic "statement" {
+    for_each = var.deploy.ui_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "UploadUiObjects"
+      effect    = "Allow"
+      actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+      resources = ["${var.deploy.ui_bucket_arn}/*"]
+    }
   }
 
-  statement {
-    sid       = "InvalidateUi"
-    effect    = "Allow"
-    actions   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation", "cloudfront:GetDistribution"]
-    resources = [var.deploy.cloudfront_distribution_arn]
+  dynamic "statement" {
+    for_each = var.deploy.cloudfront_distribution_arn == null ? [] : [1]
+    content {
+      sid       = "InvalidateUi"
+      effect    = "Allow"
+      actions   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation", "cloudfront:GetDistribution"]
+      resources = [var.deploy.cloudfront_distribution_arn]
+    }
   }
 }
 

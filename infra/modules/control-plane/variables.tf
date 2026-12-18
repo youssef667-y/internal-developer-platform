@@ -91,10 +91,10 @@ variable "environment" {
   default     = {}
 }
 
-variable "monitoring_security_group_ids" {
-  type        = list(string)
-  description = "Security groups allowed to scrape the management port."
-  default     = []
+variable "monitoring_security_groups" {
+  type        = map(string)
+  description = "Security groups allowed to scrape the management port, by a name known before apply."
+  default     = {}
 }
 
 variable "log_retention_days" {

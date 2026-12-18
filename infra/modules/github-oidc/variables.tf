@@ -28,9 +28,9 @@ variable "deploy" {
     ecr_repository_arn          = string
     ecs_service_arn             = string
     task_role_arns              = list(string)
-    ui_bucket_arn               = string
-    cloudfront_distribution_arn = string
+    ui_bucket_arn               = optional(string)
+    cloudfront_distribution_arn = optional(string)
   })
-  description = "What the gated CD workflow may deploy to. Null: no deploy role."
+  description = "What the gated CD workflow may deploy to; the UI fields are null when the UI is not hosted on AWS. Null: no deploy role."
   default     = null
 }

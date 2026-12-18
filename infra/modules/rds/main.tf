@@ -19,11 +19,12 @@ resource "aws_security_group" "db" {
   tags        = merge(var.tags, { Name = "${var.name}-db" })
 }
 
+# Keyed by a static name, so the rules can be planned before the client groups exist.
 resource "aws_vpc_security_group_ingress_rule" "clients" {
-  for_each = toset(var.client_security_group_ids)
+  for_each = var.client_security_groups
 
   security_group_id            = aws_security_group.db.id
-  description                  = "PostgreSQL from ${each.value}"
+  description                  = "PostgreSQL from ${each.key}"
   referenced_security_group_id = each.value
   ip_protocol                  = "tcp"
   from_port                    = 5432
@@ -80,7 +81,7 @@ resource "aws_db_instance" "this" {
   auto_minor_version_upgrade          = true
   apply_immediately                   = true
 
-  backup_retention_period   = 7
+  backup_retention_period   = var.backup_retention_days
   copy_tags_to_snapshot     = true
   deletion_protection       = var.deletion_protection
   skip_final_snapshot       = false

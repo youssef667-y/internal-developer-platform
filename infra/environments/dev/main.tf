@@ -10,8 +10,11 @@ locals {
   # The control plane runs on AWS once an image tag is set (Phase 2). Until then it runs on a
   # laptop (Phase 1), and none of the resources below that cost money exist.
   aws_control_plane = var.control_plane_image_tag != null && var.control_plane_image_tag != ""
+  # The UI on S3 and CloudFront, unless turned off (new AWS accounts need to be verified by AWS
+  # Support before they can create CloudFront distributions).
+  aws_frontend = local.aws_control_plane && var.cloudfront_enabled
 
-  ui_urls = concat(var.ui_urls, local.aws_control_plane ? [module.frontend[0].url] : [])
+  ui_urls = concat(var.ui_urls, local.aws_frontend ? [module.frontend[0].url] : [])
 }
 
 module "network" {
@@ -92,8 +95,8 @@ module "github_oidc" {
     ecr_repository_arn          = module.control_plane_registry.repository_arn
     ecs_service_arn             = module.control_plane[0].service_arn
     task_role_arns              = [module.iam.control_plane_role_arn, module.control_plane[0].execution_role_arn]
-    ui_bucket_arn               = module.frontend[0].bucket_arn
-    cloudfront_distribution_arn = module.frontend[0].distribution_arn
+    ui_bucket_arn               = one(module.frontend[*].bucket_arn)
+    cloudfront_distribution_arn = one(module.frontend[*].distribution_arn)
   } : null
 }
 
@@ -112,12 +115,13 @@ module "database" {
   source = "../../modules/rds"
   count  = local.aws_control_plane ? 1 : 0
 
-  name                      = local.name
-  vpc_id                    = module.network.vpc_id
-  subnet_ids                = module.network.public_subnet_ids
-  client_security_group_ids = [module.control_plane[0].security_group_id]
-  deletion_protection       = var.database_deletion_protection
-  tags                      = local.common_tags
+  name                   = local.name
+  vpc_id                 = module.network.vpc_id
+  subnet_ids             = module.network.public_subnet_ids
+  client_security_groups = { control-plane = module.control_plane[0].security_group_id }
+  deletion_protection    = var.database_deletion_protection
+  backup_retention_days  = var.database_backup_retention_days
+  tags                   = local.common_tags
 }
 
 # CloudFront sends this value to the ALB, and only requests carrying it reach the control plane.
@@ -175,7 +179,7 @@ module "control_plane" {
     PROVIDER_ECS_LOG_GROUP          = module.ecs_cluster.services_log_group_name
     PROVIDER_ECS_VPC_ID             = module.network.vpc_id
     PROVIDER_ECS_LISTENER_ARN       = module.alb.listener_arn
-    AUTH_ALLOWED_ORIGINS            = module.frontend[0].url
+    AUTH_ALLOWED_ORIGINS            = local.aws_frontend ? module.frontend[0].url : join(",", [for url in var.ui_urls : trimsuffix(url, "/")])
     RECONCILER_SCHEDULING_ENABLED   = "true"
     PLATFORM_IMAGES_ALLOWED         = join(",", concat([module.ecr.repository_url], var.allowed_images))
     }, var.base_domain == "" ? {} : {
@@ -187,7 +191,7 @@ module "control_plane" {
 
 module "frontend" {
   source = "../../modules/frontend"
-  count  = local.aws_control_plane ? 1 : 0
+  count  = local.aws_frontend ? 1 : 0
 
   name                = local.name
   alb_dns_name        = module.alb.alb_dns_name

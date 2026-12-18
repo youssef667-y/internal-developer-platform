@@ -136,7 +136,9 @@ jobs:
           fi
       # Hashed assets first, then index.html, so a browser never loads an index whose assets are
       # missing; then stale files go. config.json is Terraform's and is never touched here.
+      # Skipped when the UI is not hosted on AWS (cloudfront_enabled = false).
       - name: Publish UI
+        if: vars.UI_BUCKET != ''
         env:
           BUCKET: ${{ vars.UI_BUCKET }}
           DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}

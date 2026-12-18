@@ -91,10 +91,10 @@ resource "aws_vpc_security_group_ingress_rule" "health_from_alb" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "metrics_from_monitoring" {
-  for_each = toset(var.monitoring_security_group_ids)
+  for_each = var.monitoring_security_groups
 
   security_group_id            = aws_security_group.this.id
-  description                  = "Prometheus scrapes the management port"
+  description                  = "Prometheus (${each.key}) scrapes the management port"
   referenced_security_group_id = each.value
   ip_protocol                  = "tcp"
   from_port                    = local.management_port

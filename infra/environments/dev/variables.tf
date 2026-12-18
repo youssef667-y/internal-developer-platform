@@ -91,6 +91,22 @@ variable "database_deletion_protection" {
   default     = true
 }
 
+variable "database_backup_retention_days" {
+  type        = number
+  description = "Automated backups of the control plane's database, in days. Accounts on the AWS free plan allow at most 1."
+  default     = 7
+}
+
+variable "cloudfront_enabled" {
+  type        = bool
+  description = <<-EOT
+    Host the UI on S3 and CloudFront, and route the API through it. New AWS accounts must be
+    verified by AWS Support before they can create CloudFront distributions; until then set this to
+    false. The API is then reachable only with the origin header, and the UI runs elsewhere.
+  EOT
+  default     = true
+}
+
 variable "base_domain" {
   type        = string
   description = "Optional domain whose subdomains route to tenant services (PROVIDER_ECS_BASE_DOMAIN)."
