@@ -57,7 +57,7 @@ export function CreateService() {
               onChange={(e) => setName(e.target.value)}
             />
           </Field>
-          <Field label="Container image" hint="Any image the platform can pull, e.g. from your team's ECR repository.">
+          <Field label="Container image" hint="From the platform's ECR repository, Docker official images (nginx:1.28) or the AWS public gallery (public.ecr.aws/…).">
             <Input required value={image} onChange={(e) => setImage(e.target.value)} />
           </Field>
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
