@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -33,13 +34,15 @@ public class ServiceConfigService {
 	private final Deployments deployments;
 	private final SecretStore secretStore;
 	private final TransactionTemplate transactions;
+	private final AuditLog auditLog;
 
 	ServiceConfigService(ServiceLookup lookup, Deployments deployments, SecretStore secretStore,
-			PlatformTransactionManager transactionManager) {
+			PlatformTransactionManager transactionManager, AuditLog auditLog) {
 		this.lookup = lookup;
 		this.deployments = deployments;
 		this.secretStore = secretStore;
 		this.transactions = new TransactionTemplate(transactionManager);
+		this.auditLog = auditLog;
 	}
 
 	@Transactional(readOnly = true)
@@ -56,7 +59,11 @@ public class ServiceConfigService {
 		Service service = lookup.liveService(serviceId);
 		Revision desired = lookup.desiredRevision(service);
 		Revision next = deployments.saveNextRevision(service, RevisionDraft.of(desired).withEnv(env));
-		return deployments.start(service, next, service.getReplicas(), DeploymentKind.CONFIG);
+		DeploymentResponse deployment = deployments.start(service, next, service.getReplicas(), DeploymentKind.CONFIG);
+		// Names only: values may still be sensitive even when they are not secrets.
+		auditLog.record("env.replace", serviceId, Map.of("names", new TreeSet<>(next.getEnv().keySet()),
+				"revision", next.getNumber(), "deployment", deployment.id()));
+		return deployment;
 	}
 
 	@Transactional(readOnly = true)
@@ -92,7 +99,10 @@ public class ServiceConfigService {
 			Map<String, SecretReference> secrets = new HashMap<>(desired.getSecrets());
 			secrets.put(name, reference);
 			Revision next = deployments.saveNextRevision(service, RevisionDraft.of(desired).withSecrets(secrets));
-			return deployments.start(service, next, service.getReplicas(), DeploymentKind.CONFIG);
+			DeploymentResponse deployment = deployments.start(service, next, service.getReplicas(), DeploymentKind.CONFIG);
+			auditLog.record("secret.put", serviceId,
+					Map.of("name", name, "revision", next.getNumber(), "deployment", deployment.id()));
+			return deployment;
 		});
 	}
 
@@ -111,7 +121,10 @@ public class ServiceConfigService {
 		Map<String, SecretReference> secrets = new HashMap<>(desired.getSecrets());
 		secrets.remove(name);
 		Revision next = deployments.saveNextRevision(service, RevisionDraft.of(desired).withSecrets(secrets));
-		return deployments.start(service, next, service.getReplicas(), DeploymentKind.CONFIG);
+		DeploymentResponse deployment = deployments.start(service, next, service.getReplicas(), DeploymentKind.CONFIG);
+		auditLog.record("secret.delete", serviceId,
+				Map.of("name", name, "revision", next.getNumber(), "deployment", deployment.id()));
+		return deployment;
 	}
 
 	private static void checkCanHoldSecret(Revision desired, String name) {

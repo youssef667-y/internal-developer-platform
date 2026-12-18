@@ -31,18 +31,24 @@ public class ServiceApplicationService {
 	private final DeploymentRepository deploymentRepository;
 	private final ServiceLookup lookup;
 	private final Deployments deployments;
+	private final ImagePolicy imagePolicy;
+	private final AuditLog auditLog;
 
 	ServiceApplicationService(
 			ServiceRepository serviceRepository,
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
 			ServiceLookup lookup,
-			Deployments deployments) {
+			Deployments deployments,
+			ImagePolicy imagePolicy,
+			AuditLog auditLog) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
 		this.lookup = lookup;
 		this.deployments = deployments;
+		this.imagePolicy = imagePolicy;
+		this.auditLog = auditLog;
 	}
 
 	@Transactional
@@ -54,6 +60,7 @@ public class ServiceApplicationService {
 		RevisionDraft draft = new RevisionDraft(request.image(), request.cpu(), request.memory(), request.port(),
 				request.healthCheckPath(), request.env(), Map.of());
 		draft.validate();
+		imagePolicy.check(draft.image());
 
 		Service service = new Service(tenantId, request.name(), request.replicas());
 		serviceRepository.saveAndFlush(service);
@@ -62,6 +69,8 @@ public class ServiceApplicationService {
 		service.setDesiredRevision(revision.getId());
 		serviceRepository.saveAndFlush(service);
 		deploymentRepository.save(new Deployment(service.getId(), revision.getId(), DeploymentKind.CREATE));
+		auditLog.record("service.create", service.getId(),
+				Map.of("name", service.getName(), "image", draft.image(), "replicas", service.getReplicas()));
 		return toResponse(service);
 	}
 
@@ -96,6 +105,9 @@ public class ServiceApplicationService {
 			}
 			revision = lookup.revision(serviceId, request.revisionId());
 		} else if (request.changesRevision()) {
+			if (request.image() != null) {
+				imagePolicy.check(request.image());
+			}
 			revision = deployments.saveNextRevision(service, RevisionDraft.of(lookup.desiredRevision(service)).with(request));
 		} else if (request.replicas() != null) {
 			revision = lookup.desiredRevision(service);
@@ -105,7 +117,10 @@ public class ServiceApplicationService {
 		}
 
 		int replicas = request.replicas() == null ? service.getReplicas() : request.replicas();
-		return deployments.start(service, revision, replicas, DeploymentKind.DEPLOY);
+		DeploymentResponse deployment = deployments.start(service, revision, replicas, DeploymentKind.DEPLOY);
+		auditLog.record("service.deploy", serviceId, Map.of("revision", revision.getNumber(),
+				"image", revision.getImage(), "replicas", replicas, "deployment", deployment.id()));
+		return deployment;
 	}
 
 	/**
@@ -139,7 +154,10 @@ public class ServiceApplicationService {
 			target = lookup.revision(serviceId, previous.getRevisionId());
 		}
 
-		return deployments.start(service, target, service.getReplicas(), DeploymentKind.ROLLBACK);
+		DeploymentResponse deployment = deployments.start(service, target, service.getReplicas(), DeploymentKind.ROLLBACK);
+		auditLog.record("service.rollback", serviceId,
+				Map.of("revision", target.getNumber(), "image", target.getImage(), "deployment", deployment.id()));
+		return deployment;
 	}
 
 	@Transactional(readOnly = true)
@@ -170,6 +188,7 @@ public class ServiceApplicationService {
 		Service service = lookup.service(serviceId);
 		service.markDeleting();
 		serviceRepository.save(service);
+		auditLog.record("service.delete", serviceId, Map.of("name", service.getName()));
 		return toResponse(service);
 	}
 

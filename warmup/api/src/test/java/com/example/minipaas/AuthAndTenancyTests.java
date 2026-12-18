@@ -175,6 +175,7 @@ class AuthAndTenancyTests {
 		attempts.add(call(HttpMethod.GET, "/services/" + id + "/env", beta, null));
 		attempts.add(call(HttpMethod.GET, "/services/" + id + "/secrets", beta, null));
 		attempts.add(call(HttpMethod.GET, "/services/" + id + "/logs", beta, null));
+		attempts.add(call(HttpMethod.GET, "/services/" + id + "/audit", beta, null));
 		attempts.add(call(HttpMethod.POST, "/services/" + id + "/deploy", beta, "{\"image\":\"evil:latest\"}"));
 		attempts.add(call(HttpMethod.POST, "/services/" + id + "/rollback", beta, null));
 		attempts.add(call(HttpMethod.PUT, "/services/" + id + "/env", beta, "{\"env\":{\"EVIL\":\"1\"}}"));
@@ -187,6 +188,7 @@ class AuthAndTenancyTests {
 			assertThat(attempt.getBody()).contains("SERVICE_NOT_FOUND").doesNotContain(name);
 		}
 		assertThat(json(call(HttpMethod.GET, "/services", beta, null)).get("content").toString()).doesNotContain(id);
+		assertThat(json(call(HttpMethod.GET, "/audit", beta, null)).get("content").toString()).doesNotContain(id);
 		assertThat(generation(id)).as("nothing changed").isEqualTo(generation);
 		assertThat(jdbcTemplate.queryForObject("select status from services where id = ?", String.class,
 				UUID.fromString(id))).isEqualTo("DEPLOYING");

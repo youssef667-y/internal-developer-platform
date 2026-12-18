@@ -1,6 +1,7 @@
 import { accessToken, forgetTokens } from './auth'
 import type { AppConfig } from './config'
 import type {
+  AuditEvent,
   CreateServiceInput,
   DeployInput,
   Deployment,
@@ -41,6 +42,7 @@ export interface Api {
   deleteSecret(id: string, name: string): Promise<Deployment>
   logs(id: string, query: { start: string; end: string; filter?: string; nextToken?: string }): Promise<Logs>
   dashboardsAccess(): Promise<{ team: string }>
+  audit(id: string): Promise<Page<AuditEvent>>
 }
 
 export function createApi(config: AppConfig, onSignedOut: () => void): Api {
@@ -90,6 +92,7 @@ export function createApi(config: AppConfig, onSignedOut: () => void): Api {
     rollback: (id, revisionId) => request('POST', `${services(id)}/rollback`, revisionId ? { revisionId } : undefined),
     remove: (id) => request('DELETE', services(id)),
     deployments: (id) => request('GET', `${services(id)}/deployments?size=50&sort=createdAt,desc`),
+    audit: (id) => request('GET', `${services(id)}/audit?size=100`),
     revisions: (id) => request('GET', `${services(id)}/revisions?size=50`),
     env: (id) => request('GET', `${services(id)}/env`),
     replaceEnv: (id, env) => request('PUT', `${services(id)}/env`, { env }),

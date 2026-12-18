@@ -71,6 +71,16 @@ export interface Revision {
   createdAt: string
 }
 
+export interface AuditEvent {
+  id: string
+  occurredAt: string
+  /** A user name, or "reconciler" for what the platform concluded on its own. */
+  actor: string
+  action: string
+  serviceId: string | null
+  details: Record<string, unknown>
+}
+
 export interface Page<T> {
   content: T[]
   page: { size: number; number: number; totalElements: number; totalPages: number }

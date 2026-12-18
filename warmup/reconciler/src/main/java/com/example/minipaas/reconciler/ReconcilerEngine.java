@@ -1,5 +1,7 @@
 package com.example.minipaas.reconciler;
 
+import com.example.minipaas.domain.AuditEvent;
+import com.example.minipaas.domain.AuditEventRepository;
 import com.example.minipaas.domain.Deployment;
 import com.example.minipaas.domain.DeploymentRepository;
 import com.example.minipaas.domain.DeploymentStatus;
@@ -23,6 +25,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -95,6 +98,7 @@ public class ReconcilerEngine {
 	private final ComputeProvider computeProvider;
 	private final SecretStore secretStore;
 	private final ServiceDashboards dashboards;
+	private final AuditEventRepository auditEvents;
 	private final TransactionTemplate transactions;
 	private final Clock clock;
 	private final MeterRegistry meters;
@@ -107,10 +111,11 @@ public class ReconcilerEngine {
 			ComputeProvider computeProvider,
 			SecretStore secretStore,
 			ServiceDashboards dashboards,
+			AuditEventRepository auditEvents,
 			PlatformTransactionManager transactionManager,
 			MeterRegistry meters) {
 		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider, secretStore, dashboards,
-				transactionManager, Clock.systemUTC(), meters);
+				auditEvents, transactionManager, Clock.systemUTC(), meters);
 	}
 
 	ReconcilerEngine(
@@ -120,6 +125,7 @@ public class ReconcilerEngine {
 			ComputeProvider computeProvider,
 			SecretStore secretStore,
 			ServiceDashboards dashboards,
+			AuditEventRepository auditEvents,
 			PlatformTransactionManager transactionManager,
 			Clock clock,
 			MeterRegistry meters) {
@@ -129,6 +135,7 @@ public class ReconcilerEngine {
 		this.computeProvider = computeProvider;
 		this.secretStore = secretStore;
 		this.dashboards = dashboards;
+		this.auditEvents = auditEvents;
 		this.transactions = new TransactionTemplate(transactionManager);
 		this.clock = clock;
 		this.meters = meters;
@@ -392,6 +399,7 @@ public class ReconcilerEngine {
 		if (work.mode() == Mode.TEARDOWN) {
 			if (outcome.teardownComplete()) {
 				service.markDeleted();
+				audit(service, "service.deleted", Map.of());
 				log.info("Service {} deleted", service.getId());
 			}
 			return;
@@ -427,6 +435,10 @@ public class ReconcilerEngine {
 							+ describe(observed.message()));
 				} else {
 					// Drift correction started a rollout, for example after the service was deleted by hand.
+					if (service.getStatus() != ServiceStatus.DEPLOYING) {
+						audit(service, "service.drift_corrected", Map.of("revision", work.revision().getNumber(),
+								"found", observed.rollout().name()));
+					}
 					service.markDeploying();
 				}
 			}
@@ -439,6 +451,12 @@ public class ReconcilerEngine {
 				// OBSERVE_ONLY: nothing to change.
 			}
 		}
+	}
+
+	/** An audit entry for what the reconciler concluded, in the transaction that records it. */
+	private void audit(Service service, String action, Map<String, ?> details) {
+		auditEvents.save(new AuditEvent(clock.instant(), service.getTenantId(), AuditEvent.RECONCILER, action,
+				service.getId(), details));
 	}
 
 	private void timeReconcile(Work work, String result, long startedNanos) {
@@ -478,6 +496,8 @@ public class ReconcilerEngine {
 		if (deployment != null) {
 			deployment.succeed();
 			countDeployment(deployment, "succeeded");
+			audit(service, "deployment.succeeded", Map.of("deployment", deployment.getId(),
+					"kind", deployment.getKind().name(), "revision", work.revision().getNumber()));
 			log.info("Deployment {} of service {} succeeded (revision {})",
 					deployment.getId(), service.getId(), work.revision().getNumber());
 		}
@@ -489,6 +509,9 @@ public class ReconcilerEngine {
 		if (deployment != null) {
 			deployment.fail(error);
 			countDeployment(deployment, "failed");
+			audit(service, "deployment.failed", Map.of("deployment", deployment.getId(),
+					"kind", deployment.getKind().name(), "revision", work.revision().getNumber(),
+					"error", error.length() > 500 ? error.substring(0, 500) : error));
 			log.warn("Deployment {} of service {} failed (revision {}): {}",
 					deployment.getId(), service.getId(), work.revision().getNumber(), error);
 		}

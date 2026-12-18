@@ -1,6 +1,7 @@
 package com.example.minipaas.web;
 
 import com.example.minipaas.service.DuplicateServiceException;
+import com.example.minipaas.service.ImageNotAllowedException;
 import com.example.minipaas.service.RevisionNotFoundException;
 import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.service.RollbackNotPossibleException;
@@ -61,6 +62,12 @@ public class ApiExceptionHandler {
 		return ResponseEntity.status(HttpStatus.CONFLICT)
 				.body(ApiError.of("CONCURRENT_MODIFICATION",
 						"The service was modified by another request; retry the request"));
+	}
+
+	@ExceptionHandler(ImageNotAllowedException.class)
+	ResponseEntity<ApiError> imageNotAllowed(ImageNotAllowedException exception) {
+		return ResponseEntity.badRequest()
+				.body(ApiError.of("IMAGE_NOT_ALLOWED", exception.getMessage()));
 	}
 
 	@ExceptionHandler(IllegalArgumentException.class)

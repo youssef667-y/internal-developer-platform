@@ -234,6 +234,28 @@ Read a service's container output, oldest first. By default this is the last 15 
 
 With the ECS provider, lines come from CloudWatch Logs: the task definitions' `awslogs` driver writes them to streams named `<family>/app/<task id>`, and the API reads only the streams of the requested service. The control-plane role may call `logs:FilterLogEvents` on that one log group. With the fake provider there are no containers, so the endpoint returns a single explanatory line.
 
+### Audit log
+
+Every change is recorded with who made it, in the same transaction as the change: `service.create`, `service.deploy`, `service.rollback`, `env.replace`, `secret.put`, `secret.delete` and `service.delete`. The reconciler adds what it concluded, as actor `reconciler`: `deployment.succeeded`, `deployment.failed`, `service.drift_corrected` and `service.deleted`. Entries hold names, never secret or variable values. The table refuses `UPDATE`, `DELETE` and `TRUNCATE` (Flyway V8).
+
+```powershell
+(Invoke-RestMethod "http://localhost:8080/services/$($service.id)/audit").content |
+  Format-Table occurredAt, actor, action
+Invoke-RestMethod http://localhost:8080/audit       # the whole tenant, newest first
+```
+
+The UI shows it on each service's **Activity** tab.
+
+### Allowed images
+
+Images must come from an allowed registry or repository (spec section 12). By default these are Docker official images (`nginx:1.28` is `docker.io/library/nginx:1.28`) and the AWS public gallery (`public.ecr.aws/`). On AWS, Terraform adds the platform's tenant-services ECR repository. Anything else is answered with `400 IMAGE_NOT_ALLOWED` before a revision is created:
+
+```text
+PLATFORM_IMAGES_ALLOWED=docker.io/library/,public.ecr.aws/,<account>.dkr.ecr.<region>.amazonaws.com/<repository>
+```
+
+An entry ending in `/` allows everything below it; any other entry is exactly one repository. `*` allows any well-formed image, for local experiments.
+
 ### Revisions and rollback
 
 Every deploy that changes the image or configuration creates a new **immutable** revision; the database rejects updates to a revision. List them newest first. `desired` marks the revision the service should run; `live` marks the revision of its last successful deployment:

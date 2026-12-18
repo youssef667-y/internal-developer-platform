@@ -3,6 +3,7 @@ package com.example.minipaas;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.example.minipaas.domain.AuditEventRepository;
 import com.example.minipaas.domain.DeploymentRepository;
 import com.example.minipaas.domain.Revision;
 import com.example.minipaas.domain.RevisionRepository;
@@ -97,6 +98,9 @@ class ReconcilerEngineTests {
 
 	@Autowired
 	private ServiceDashboards dashboards;
+
+	@Autowired
+	private AuditEventRepository auditEvents;
 
 	@Autowired
 	private TenantRepository tenantRepository;
@@ -584,7 +588,8 @@ class ReconcilerEngineTests {
 		FakeDashboardProvider fake = (FakeDashboardProvider) dashboardProvider;
 		MeterRegistry meters = new SimpleMeterRegistry();
 		ReconcilerEngine measured = new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository,
-				provider, secretStore, new ServiceDashboards(fake, tenantRepository, meters), transactionManager, meters);
+				provider, secretStore, new ServiceDashboards(fake, tenantRepository, meters), auditEvents, transactionManager,
+				meters);
 		UUID serviceId = createService("grafana-down");
 		fake.failNext();
 
@@ -594,6 +599,49 @@ class ReconcilerEngineTests {
 		assertThat(deploymentStatus(serviceId)).isEqualTo("SUCCEEDED");
 		assertThat(fake.dashboard(serviceId)).isEmpty();
 		assertThat(meters.get("dashboards.failures").tag("operation", "ensure").counter().count()).isEqualTo(1);
+	}
+
+	@Test
+	void theAuditLogRecordsWhatUsersAskedForAndWhatTheReconcilerConcluded() throws Exception {
+		UUID serviceId = createService("audited");
+		reconciler.reconcile(serviceId);
+
+		deploy(serviceId, "nginx:does-not-exist");
+		provider.failNextRollout("ECS deployment circuit breaker: tasks failed to start.");
+		reconciler.reconcile(serviceId);
+
+		deploy(serviceId, "nginx:1.28");
+		reconciler.reconcile(serviceId);
+
+		provider.deleteExternally(serviceId);
+		provider.setRolloutObserves(1);
+		reconciler.reconcile(serviceId);
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("RUNNING");
+
+		delete(serviceId);
+		expireLease(serviceId);
+		reconciler.reconcile(serviceId);
+		assertThat(status(serviceId)).isEqualTo("DELETED");
+
+		List<String> entries = jdbcTemplate.queryForList("""
+				select actor || ' ' || action from audit_events
+				where service_id = ? order by occurred_at, id""", String.class, serviceId);
+		assertThat(entries).containsExactly(
+				"developer service.create",
+				"reconciler deployment.succeeded",
+				"developer service.deploy",
+				"reconciler deployment.failed",
+				"developer service.deploy",
+				"reconciler deployment.succeeded",
+				"reconciler service.drift_corrected",
+				"developer service.delete",
+				"reconciler service.deleted");
+		assertThat(jdbcTemplate.queryForObject("""
+				select details ->> 'error' from audit_events
+				where service_id = ? and action = 'deployment.failed'""", String.class, serviceId))
+				.contains("circuit breaker");
 	}
 
 	private void watchUntilFinished(ReconcilerEngine engine, UUID serviceId) {
@@ -652,7 +700,7 @@ class ReconcilerEngineTests {
 
 	private ReconcilerEngine engine(ComputeProvider computeProvider, MeterRegistry meters) {
 		return new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
-				secretStore, dashboards, transactionManager, meters);
+				secretStore, dashboards, auditEvents, transactionManager, meters);
 	}
 
 	/**

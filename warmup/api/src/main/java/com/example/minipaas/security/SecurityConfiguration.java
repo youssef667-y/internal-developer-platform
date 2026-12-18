@@ -1,5 +1,6 @@
 package com.example.minipaas.security;
 
+import com.example.minipaas.service.CurrentActor;
 import com.example.minipaas.service.CurrentTenant;
 import com.example.minipaas.web.ApiError;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -89,7 +90,7 @@ class SecurityConfiguration {
 						.requestMatchers(HttpMethod.PUT, "/services/*/env", "/services/*/secrets/*")
 						.hasRole(Role.DEVELOPER.name())
 						.requestMatchers(HttpMethod.DELETE, "/services/*/secrets/*").hasRole(Role.DEVELOPER.name())
-						.requestMatchers(HttpMethod.GET, "/services", "/services/**").hasRole(Role.VIEWER.name())
+						.requestMatchers(HttpMethod.GET, "/services", "/services/**", "/audit").hasRole(Role.VIEWER.name())
 						// Anything not listed above is refused, so a new endpoint is closed until given a rule.
 						.anyRequest().denyAll());
 
@@ -128,6 +129,11 @@ class SecurityConfiguration {
 	@Bean
 	CurrentTenant currentTenant() {
 		return new SecurityCurrentTenant();
+	}
+
+	@Bean
+	CurrentActor currentActor() {
+		return new SecurityCurrentActor();
 	}
 
 	/**

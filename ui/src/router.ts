@@ -1,7 +1,16 @@
 import { useEffect, useState } from 'react'
 
 /** Hash routes, so the static host needs no rewrite rules: #/services, #/services/{id}/{tab}. */
-export const TABS = ['overview', 'deployments', 'revisions', 'environment', 'secrets', 'logs', 'settings'] as const
+export const TABS = [
+  'overview',
+  'deployments',
+  'revisions',
+  'environment',
+  'secrets',
+  'logs',
+  'activity',
+  'settings',
+] as const
 export type Tab = (typeof TABS)[number]
 
 export type Route = { page: 'services' } | { page: 'new' } | { page: 'service'; id: string; tab: Tab }

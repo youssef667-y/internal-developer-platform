@@ -31,6 +31,15 @@ export function useDeployments(id: string, settling: boolean) {
   })
 }
 
+export function useAudit(id: string, settling: boolean) {
+  const { api } = useApp()
+  return useQuery({
+    queryKey: ['audit', id],
+    queryFn: () => api.audit(id),
+    refetchInterval: settling ? 3_000 : 20_000,
+  })
+}
+
 export function useRevisions(id: string) {
   const { api } = useApp()
   return useQuery({ queryKey: ['revisions', id], queryFn: () => api.revisions(id) })
@@ -41,7 +50,7 @@ export function useRefreshService(id: string) {
   const queryClient = useQueryClient()
   return () =>
     Promise.all(
-      ['service', 'deployments', 'revisions', 'env', 'secrets'].map((key) =>
+      ['service', 'deployments', 'revisions', 'env', 'secrets', 'audit'].map((key) =>
         queryClient.invalidateQueries({ queryKey: [key, id] }),
       ),
     ).then(() => queryClient.invalidateQueries({ queryKey: ['services'] }))

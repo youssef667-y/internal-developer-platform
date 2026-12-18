@@ -1,4 +1,5 @@
 import { ApiError } from '../api'
+import { Activity } from './Activity'
 import { links, TABS, type Tab } from '../router'
 import { EnvEditor } from './EnvEditor'
 import { isSettling, useService } from './hooks'
@@ -18,6 +19,7 @@ const TAB_LABELS: Record<Tab, string> = {
   environment: 'Environment',
   secrets: 'Secrets',
   logs: 'Logs',
+  activity: 'Activity',
   settings: 'Settings',
 }
 
@@ -85,6 +87,7 @@ export function ServiceDetail({ id, tab }: { id: string; tab: Tab }) {
       {tab === 'environment' && <EnvEditor serviceId={id} />}
       {tab === 'secrets' && <SecretsPanel serviceId={id} />}
       {tab === 'logs' && <LogsViewer serviceId={id} />}
+      {tab === 'activity' && <Activity serviceId={id} settling={isSettling(data)} />}
       {tab === 'settings' && <Settings service={data} />}
     </div>
   )
