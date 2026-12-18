@@ -101,3 +101,9 @@ output "control_plane_log_group_name" {
 output "github_deploy_role_arn" {
   value = one(module.github_oidc[*].deploy_role_arn)
 }
+
+output "api_origin_header" {
+  description = "The header the ALB requires on API requests; CloudFront adds it. To call the API without CloudFront: curl -H \"$(terraform output -raw api_origin_header)\" http://<alb>/services"
+  value       = local.aws_control_plane ? "X-Mini-Paas-Origin: ${terraform_data.origin_header[0].output}" : null
+  sensitive   = true
+}
