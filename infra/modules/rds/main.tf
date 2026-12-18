@@ -84,11 +84,17 @@ resource "aws_db_instance" "this" {
   auto_minor_version_upgrade          = true
   apply_immediately                   = true
 
-  backup_retention_period   = var.backup_retention_days
-  copy_tags_to_snapshot     = true
-  deletion_protection       = var.deletion_protection
-  skip_final_snapshot       = false
-  final_snapshot_identifier = "${var.name}-final"
+  backup_retention_period = var.backup_retention_days
+  copy_tags_to_snapshot   = true
+  deletion_protection     = var.deletion_protection
+  skip_final_snapshot     = false
+  # The name carries the instance's creation time, so the next teardown does not collide with a
+  # snapshot kept from an earlier one. ignore_changes keeps it fixed for the instance's lifetime.
+  final_snapshot_identifier = "${var.name}-final-${formatdate("YYYYMMDDhhmm", timestamp())}"
 
   tags = var.tags
+
+  lifecycle {
+    ignore_changes = [final_snapshot_identifier]
+  }
 }

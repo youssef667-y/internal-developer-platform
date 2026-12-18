@@ -144,7 +144,7 @@ CloudFront's URL is added to the Cognito app client's callback and sign-out URLs
 
 Two account restrictions can get in the way, and each has a setting:
 
-- **New AWS accounts cannot create CloudFront distributions** until AWS Support verifies them ("Your account must be verified before you can add new CloudFront resources"). Until then, set `cloudfront_enabled = false`. The control plane still runs, but its API answers only requests that carry the origin header, and the UI runs elsewhere, for example with `npm run dev`.
+- **New AWS accounts cannot create CloudFront distributions** until AWS Support verifies them ("Your account must be verified before you can add new CloudFront resources"). Until then, set `cloudfront_enabled = false`. The control plane still runs, but its API answers only requests that carry the origin header (`terraform output -raw api_origin_header`), and the UI runs elsewhere, for example with `npm run dev` ([runbook](../docs/runbooks/phase2-demo.md#b-on-aws)). Without CloudFront and without a domain, tokens and the header travel over plain HTTP all the way to the ALB: use this mode only for short demos with test users.
 - **Accounts on the AWS free plan** allow at most one day of automated RDS backups: set `database_backup_retention_days = 1`.
 
 ### First deployment
@@ -176,7 +176,15 @@ Flyway creates the schema when the control plane first starts. Its logs are in t
 
 Repository variables it needs, all from `terraform output`: `AWS_DEPLOY_ROLE_ARN` (`github_deploy_role_arn`), `CONTROL_PLANE_ECR_REPOSITORY`, `ECS_CLUSTER` (`ecs_cluster_name`), `CONTROL_PLANE_SERVICE`, `CONTROL_PLANE_TASK_FAMILY`, `UI_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`. Also set `CONTROL_PLANE_IMAGE_TAG` to the tag in `terraform.tfvars`, so the CI plan matches.
 
-Terraform owns the task definition's settings and CD owns its image: the service ignores task definition changes made by Terraform, and the next CD run carries them out, because it starts from the latest revision.
+Terraform owns the task definition's settings and CD owns its image: the service ignores task definition changes made by Terraform, and the next CD run carries them out, because it starts from the latest revision. To roll a change out by hand instead, point the service at the family's latest revision:
+
+```powershell
+aws ecs update-service --cluster (terraform output -raw ecs_cluster_name) `
+  --service (terraform output -raw control_plane_service_name) `
+  --task-definition (terraform output -raw control_plane_task_family)
+```
+
+With `cloudfront_enabled = false`, leave `UI_BUCKET` and `CLOUDFRONT_DISTRIBUTION_ID` unset; CD then skips the UI.
 
 ### Teardown
 
@@ -187,7 +195,16 @@ terraform apply -var "control_plane_image_tag=$tag" -var "database_deletion_prot
 terraform destroy -var "control_plane_image_tag=$tag" -var "database_deletion_protection=false"
 ```
 
-The final snapshot `<name>-final` stays, and costs a few cents a month. Delete it only once you are sure: a second teardown needs that name free. Delete the images in the two ECR repositories first, or `destroy` stops at them.
+Empty the two ECR repositories first, untagged manifests included (builds push attestations without tags), or `destroy` stops at them:
+
+```powershell
+foreach ($repo in "mini-paas-dev-control-plane", "mini-paas-dev-tenant-services") {
+  aws ecr list-images --repository-name $repo --query 'imageIds[*]' --output json | Out-File -Encoding ascii ids.json
+  aws ecr batch-delete-image --repository-name $repo --image-ids file://ids.json   # fails harmlessly when empty
+}
+```
+
+Each teardown keeps a final snapshot named `<name>-final-<creation time of the instance>`, which costs a few cents a month. Delete old ones only once you are sure (`aws rds delete-db-snapshot`).
 
 ### Monthly cost of the always-on additions (eu-north-1, on-demand)
 
