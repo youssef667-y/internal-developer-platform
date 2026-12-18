@@ -27,6 +27,11 @@ COPY --from=build /extracted/dependencies/ ./
 COPY --from=build /extracted/spring-boot-loader/ ./
 COPY --from=build /extracted/snapshot-dependencies/ ./
 COPY --from=build /extracted/application/ ./
+# The root filesystem is read-only on ECS, so /tmp (Tomcat's work directory) is a task volume.
+# Fargate creates such a volume owned by root with mode 0755 unless the image declares the path a
+# VOLUME, in which case it takes the image's ownership and mode: writable by everyone, sticky.
+RUN chmod 1777 /tmp
+VOLUME ["/tmp"]
 USER 10001
 # 8080: the API. 9090: actuator (MANAGEMENT_SERVER_PORT=9090 on AWS), never behind the load balancer.
 EXPOSE 8080 9090
