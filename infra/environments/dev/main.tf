@@ -14,7 +14,8 @@ locals {
   # Support before they can create CloudFront distributions).
   aws_frontend = local.aws_control_plane && var.cloudfront_enabled
 
-  ui_urls = concat(var.ui_urls, local.aws_frontend ? [module.frontend[0].url] : [])
+  # Sign-in redirect URLs, matched exactly by Cognito: the UI sends its origin with a trailing slash.
+  ui_urls = concat(var.ui_urls, local.aws_frontend ? ["${module.frontend[0].url}/"] : [])
 }
 
 module "network" {
