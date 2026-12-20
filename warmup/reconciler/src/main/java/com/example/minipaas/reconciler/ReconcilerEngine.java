@@ -1,5 +1,8 @@
 package com.example.minipaas.reconciler;
 
+import com.example.minipaas.domain.Addon;
+import com.example.minipaas.domain.AddonRepository;
+import com.example.minipaas.domain.AddonStatus;
 import com.example.minipaas.domain.AuditEvent;
 import com.example.minipaas.domain.AuditEventRepository;
 import com.example.minipaas.domain.Deployment;
@@ -10,6 +13,7 @@ import com.example.minipaas.domain.RevisionRepository;
 import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.domain.ServiceStatus;
+import com.example.minipaas.provider.AddonBinding;
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.ObservedState;
 import com.example.minipaas.provider.ObservedState.Rollout;
@@ -23,10 +27,14 @@ import io.micrometer.core.instrument.Timer;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,6 +65,9 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <p>Provider errors are retried with exponential backoff. Waiting for a rollout or a teardown
  * is not an error: the service is simply looked at again a few seconds later.
+ *
+ * <p>A revision that needs add-ons (ADR 0021) is wired to them through the {@link ServiceSpec}.
+ * Until every one of them is available, the service waits without any provider call.
  */
 @org.springframework.stereotype.Service
 public class ReconcilerEngine {
@@ -89,10 +100,13 @@ public class ReconcilerEngine {
 		/** The latest deployment FAILED and none ever succeeded: only observe. */
 		OBSERVE_ONLY,
 		/** The service is DELETING: tear it down. */
-		TEARDOWN
+		TEARDOWN,
+		/** The revision needs an add-on that is not ready (or is gone): no provider call. */
+		WAIT_FOR_ADDONS
 	}
 
 	private final ServiceRepository serviceRepository;
+	private final AddonRepository addonRepository;
 	private final RevisionRepository revisionRepository;
 	private final DeploymentRepository deploymentRepository;
 	private final ComputeProvider computeProvider;
@@ -106,6 +120,7 @@ public class ReconcilerEngine {
 	@Autowired
 	public ReconcilerEngine(
 			ServiceRepository serviceRepository,
+			AddonRepository addonRepository,
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
@@ -114,12 +129,13 @@ public class ReconcilerEngine {
 			AuditEventRepository auditEvents,
 			PlatformTransactionManager transactionManager,
 			MeterRegistry meters) {
-		this(serviceRepository, revisionRepository, deploymentRepository, computeProvider, secretStore, dashboards,
-				auditEvents, transactionManager, Clock.systemUTC(), meters);
+		this(serviceRepository, addonRepository, revisionRepository, deploymentRepository, computeProvider, secretStore,
+				dashboards, auditEvents, transactionManager, Clock.systemUTC(), meters);
 	}
 
 	ReconcilerEngine(
 			ServiceRepository serviceRepository,
+			AddonRepository addonRepository,
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
 			ComputeProvider computeProvider,
@@ -130,6 +146,7 @@ public class ReconcilerEngine {
 			Clock clock,
 			MeterRegistry meters) {
 		this.serviceRepository = serviceRepository;
+		this.addonRepository = addonRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
 		this.computeProvider = computeProvider;
@@ -238,17 +255,17 @@ public class ReconcilerEngine {
 		Service service = serviceRepository.findById(serviceId)
 				.orElseThrow(() -> new IllegalStateException("Claimed service no longer exists"));
 		if (service.getStatus() == ServiceStatus.DELETING) {
+			// Nothing is wired for a teardown, so its add-ons do not matter.
 			Revision revision = revision(service, service.getDesiredRevisionId());
-			return new Work(Mode.TEARDOWN, service.getGeneration(), toSpec(service, revision), revision,
-					service.getReplicas(), null);
+			return new Work(Mode.TEARDOWN, service.getGeneration(), toSpec(service, revision, List.of()), revision,
+					service.getReplicas(), null, null, false);
 		}
 
 		Deployment latest = deploymentRepository.findFirstByServiceIdOrderByCreatedAtDesc(serviceId).orElse(null);
 		if (latest == null) {
 			// Services created before deployments were tracked.
 			Revision revision = revision(service, service.getDesiredRevisionId());
-			return new Work(Mode.RESYNC, service.getGeneration(), toSpec(service, revision), revision,
-					service.getReplicas(), null);
+			return withAddons(Mode.RESYNC, service, revision, null);
 		}
 
 		Mode mode;
@@ -265,9 +282,40 @@ public class ReconcilerEngine {
 				revisionId = lastGood == null ? revisionId : lastGood.getRevisionId();
 			}
 		}
-		Revision revision = revision(service, revisionId);
-		return new Work(mode, service.getGeneration(), toSpec(service, revision), revision, service.getReplicas(),
-				latest.getId());
+		return withAddons(mode, service, revision(service, revisionId), latest.getId());
+	}
+
+	/**
+	 * The work for {@code mode}, with the revision's add-ons resolved to what the provider wires
+	 * in. If one of them is not ready, the service waits instead: nothing that depends on a
+	 * database moves until the database is available. A deploy that needs a deleted add-on fails.
+	 */
+	private Work withAddons(Mode mode, Service service, Revision revision, UUID deploymentId) {
+		Map<String, UUID> needed = new TreeMap<>(revision.getAddons());
+		Map<UUID, Addon> addons = needed.isEmpty() ? Map.of()
+				: addonRepository.findByIdIn(needed.values()).stream()
+						.collect(Collectors.toMap(Addon::getId, Function.identity()));
+		List<AddonBinding> bindings = new ArrayList<>();
+		String blockedBy = null;
+		boolean dependencyGone = false;
+		for (Map.Entry<String, UUID> need : needed.entrySet()) {
+			Addon addon = addons.get(need.getValue());
+			if (addon == null || addon.isDeletingOrDeleted()) {
+				blockedBy = "Add-on " + (addon == null ? need.getValue() : addon.getName()) + " needed as "
+						+ need.getKey() + " is deleted";
+				dependencyGone = true;
+				break;
+			}
+			boolean ready = addon.isWirable() && (mode != Mode.DEPLOY || addon.getStatus() == AddonStatus.AVAILABLE);
+			if (!ready) {
+				blockedBy = "Waiting for add-on " + addon.getName() + " (" + addon.getStatus() + ")";
+				break;
+			}
+			bindings.add(new AddonBinding(need.getKey(), addon.getConnectionSecretRef(), addon.getClientSecurityGroupRef()));
+		}
+		Mode effective = blockedBy == null ? mode : Mode.WAIT_FOR_ADDONS;
+		return new Work(effective, service.getGeneration(), toSpec(service, revision, bindings), revision,
+				service.getReplicas(), deploymentId, blockedBy, dependencyGone && mode == Mode.DEPLOY);
 	}
 
 	/**
@@ -277,6 +325,9 @@ public class ReconcilerEngine {
 	 * its successor has just torn down.
 	 */
 	private Outcome converge(Work work, Lease lease) {
+		if (work.mode() == Mode.WAIT_FOR_ADDONS) {
+			return new Outcome(null, null, false);
+		}
 		if (work.mode() == Mode.TEARDOWN) {
 			renew(lease);
 			boolean computeGone = computeProvider.deleteService(work.spec());
@@ -380,6 +431,9 @@ public class ReconcilerEngine {
 	 * looked at again shortly instead of at the next resync.
 	 */
 	static boolean checkAgain(Work work, Outcome outcome) {
+		if (work.mode() == Mode.WAIT_FOR_ADDONS) {
+			return !work.dependencyGone();
+		}
 		if (work.mode() == Mode.TEARDOWN) {
 			return !outcome.teardownComplete();
 		}
@@ -396,6 +450,12 @@ public class ReconcilerEngine {
 	 * Applies a successful reconcile to the service and its deployment.
 	 */
 	private void apply(Service service, Deployment deployment, Work work, Outcome outcome) {
+		if (work.mode() == Mode.WAIT_FOR_ADDONS) {
+			if (work.dependencyGone()) {
+				fail(service, deployment, work, work.blockedBy());
+			}
+			return;
+		}
 		if (work.mode() == Mode.TEARDOWN) {
 			if (outcome.teardownComplete()) {
 				service.markDeleted();
@@ -556,13 +616,14 @@ public class ReconcilerEngine {
 				.orElseThrow(() -> new IllegalStateException("Revision " + revisionId + " was not found"));
 	}
 
-	private ServiceSpec toSpec(Service service, Revision revision) {
+	private ServiceSpec toSpec(Service service, Revision revision, List<AddonBinding> addons) {
 		return new ServiceSpec(
 				service.getId(),
 				service.getTenantId(),
 				service.getName(),
 				revision.getPort(),
-				revision.getHealthCheckPath());
+				revision.getHealthCheckPath(),
+				addons);
 	}
 
 	private static String describe(String message) {
@@ -577,6 +638,8 @@ public class ReconcilerEngine {
 	/**
 	 * What one reconcile has to do, read in the prepare transaction. {@code generation} is the
 	 * generation being converged; the API may advance the service past it while work runs.
+	 * {@code blockedBy} says why a {@link Mode#WAIT_FOR_ADDONS} waits; {@code dependencyGone}
+	 * means it never will, and the deployment fails.
 	 */
 	record Work(
 			Mode mode,
@@ -584,7 +647,9 @@ public class ReconcilerEngine {
 			ServiceSpec spec,
 			Revision revision,
 			int replicas,
-			UUID deploymentId) {
+			UUID deploymentId,
+			String blockedBy,
+			boolean dependencyGone) {
 	}
 
 	/**

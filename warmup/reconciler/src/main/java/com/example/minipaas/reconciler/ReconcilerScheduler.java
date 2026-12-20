@@ -17,15 +17,19 @@ import org.springframework.stereotype.Component;
 class ReconcilerScheduler {
 
 	private final ReconcilerEngine engine;
+	private final AddonReconcilerEngine addons;
 
-	ReconcilerScheduler(ReconcilerEngine engine) {
+	ReconcilerScheduler(ReconcilerEngine engine, AddonReconcilerEngine addons) {
 		this.engine = engine;
+		this.addons = addons;
 	}
 
 	@Scheduled(
 			initialDelayString = "${reconciler.pending-interval:5s}",
 			fixedDelayString = "${reconciler.pending-interval:5s}")
 	void reconcilePending() {
+		// Add-ons first: a database that just became available lets its services move this pass.
+		addons.reconcilePending();
 		engine.reconcilePending();
 	}
 
@@ -33,6 +37,7 @@ class ReconcilerScheduler {
 			initialDelayString = "${reconciler.resync-interval:60s}",
 			fixedDelayString = "${reconciler.resync-interval:60s}")
 	void resync() {
+		addons.resyncAll();
 		engine.resyncAll();
 	}
 }

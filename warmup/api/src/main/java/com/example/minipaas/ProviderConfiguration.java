@@ -2,6 +2,10 @@ package com.example.minipaas;
 
 import com.example.minipaas.provider.ComputeProvider;
 import com.example.minipaas.provider.FakeComputeProvider;
+import com.example.minipaas.provider.database.DatabaseProvider;
+import com.example.minipaas.provider.database.DatabaseSettings;
+import com.example.minipaas.provider.database.FakeDatabaseProvider;
+import com.example.minipaas.provider.database.RdsDatabaseProvider;
 import com.example.minipaas.provider.dashboards.DashboardProvider;
 import com.example.minipaas.provider.dashboards.FakeDashboardProvider;
 import com.example.minipaas.provider.dashboards.GrafanaDashboardProvider;
@@ -50,6 +54,15 @@ public class ProviderConfiguration {
 
 	@Bean
 	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
+	DatabaseProvider fakeDatabaseProvider(
+			@Value("${provider.fake.database-create-observations:0}") int createObservations) {
+		FakeDatabaseProvider provider = new FakeDatabaseProvider();
+		provider.setCreateObservations(createObservations);
+		return provider;
+	}
+
+	@Bean
+	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
 	SecretStore fakeSecretStore() {
 		return new FakeSecretStore();
 	}
@@ -88,7 +101,7 @@ public class ProviderConfiguration {
 
 	@Configuration(proxyBeanMethods = false)
 	@ConditionalOnProperty(name = "provider.type", havingValue = "ecs")
-	@EnableConfigurationProperties(EcsProviderProperties.class)
+	@EnableConfigurationProperties({EcsProviderProperties.class, RdsProviderProperties.class})
 	static class EcsProviderConfiguration {
 
 		/**
@@ -109,12 +122,39 @@ public class ProviderConfiguration {
 		}
 
 		/**
+		 * PostgreSQL add-ons on RDS, in the services' VPC (ADR 0021). Without a DB subnet group
+		 * the platform runs, and add-ons report that they are not configured.
+		 */
+		@Bean
+		DatabaseProvider rdsDatabaseProvider(EcsProviderProperties ecs, RdsProviderProperties rds) {
+			if (rds.subnetGroup() == null || rds.subnetGroup().isBlank()) {
+				return DatabaseProvider.unavailable(
+						"add-ons are not configured on this platform (PROVIDER_RDS_SUBNET_GROUP is not set)");
+			}
+			return RdsDatabaseProvider.forSettings(new DatabaseSettings(ecs.region(), ecs.vpcId(), rds.subnetGroup(),
+					rds.instanceClass(), rds.storageGb(), rds.engineVersion(), rds.backupRetentionDays()));
+		}
+
+		/**
 		 * Container logs, from the log group the task definitions write to.
 		 */
 		@Bean
 		LogSource cloudWatchLogSource(EcsProviderProperties properties) {
 			return CloudWatchLogSource.forSettings(properties.toSettings());
 		}
+	}
+
+	/**
+	 * Bound from {@code provider.rds.*}, or environment variables such as
+	 * {@code PROVIDER_RDS_SUBNET_GROUP}.
+	 */
+	@ConfigurationProperties("provider.rds")
+	public record RdsProviderProperties(
+			String subnetGroup,
+			String instanceClass,
+			@DefaultValue("20") int storageGb,
+			String engineVersion,
+			@DefaultValue("1") int backupRetentionDays) {
 	}
 
 	/**

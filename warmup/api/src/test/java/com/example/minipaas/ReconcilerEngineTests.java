@@ -3,6 +3,7 @@ package com.example.minipaas;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
+import com.example.minipaas.domain.AddonRepository;
 import com.example.minipaas.domain.AuditEventRepository;
 import com.example.minipaas.domain.DeploymentRepository;
 import com.example.minipaas.domain.Revision;
@@ -83,6 +84,9 @@ class ReconcilerEngineTests {
 
 	@Autowired
 	private ServiceRepository serviceRepository;
+
+	@Autowired
+	private AddonRepository addonRepository;
 
 	@Autowired
 	private RevisionRepository revisionRepository;
@@ -587,7 +591,7 @@ class ReconcilerEngineTests {
 	void aGrafanaOutageNeverFailsADeployment() throws Exception {
 		FakeDashboardProvider fake = (FakeDashboardProvider) dashboardProvider;
 		MeterRegistry meters = new SimpleMeterRegistry();
-		ReconcilerEngine measured = new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository,
+		ReconcilerEngine measured = new ReconcilerEngine(serviceRepository, addonRepository, revisionRepository, deploymentRepository,
 				provider, secretStore, new ServiceDashboards(fake, tenantRepository, meters), auditEvents, transactionManager,
 				meters);
 		UUID serviceId = createService("grafana-down");
@@ -699,7 +703,7 @@ class ReconcilerEngineTests {
 	}
 
 	private ReconcilerEngine engine(ComputeProvider computeProvider, MeterRegistry meters) {
-		return new ReconcilerEngine(serviceRepository, revisionRepository, deploymentRepository, computeProvider,
+		return new ReconcilerEngine(serviceRepository, addonRepository, revisionRepository, deploymentRepository, computeProvider,
 				secretStore, dashboards, auditEvents, transactionManager, meters);
 	}
 
