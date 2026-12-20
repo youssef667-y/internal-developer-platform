@@ -219,6 +219,18 @@ Each teardown keeps a final snapshot named `<name>-final-<creation time of the i
 
 Multi-AZ RDS, a second task or a NAT gateway each roughly double their line. Stopping the service (`desired_count = 0`) leaves about $20, mostly the database.
 
+### Add-on databases (Phase 3)
+
+Terraform creates only the free part: the DB subnet group `<name>-addons` and the control plane's permissions. The databases themselves are created by the control plane when a team asks for one ([ADR 0021](../docs/adr/0021-applications-and-the-postgres-add-on.md)), and cost while they exist:
+
+| Item | About |
+| --- | --- |
+| Each add-on: RDS `db.t4g.micro` single-AZ + 20 GB gp3, 1 day of backups | $15 a month |
+| Its credentials secret | $0.40 a month |
+| Its final snapshot, after deletion | storage per GB-month, until deleted by hand |
+
+A team can have at most 2 (`PLATFORM_ADDONS_MAX_PER_TENANT`). The control plane may create instances and security groups only with the tag `managed-by=paas`, change or delete only what it tagged, and read the value only of the add-on credentials it generated. `terraform destroy` does not know about add-on databases: delete the applications first and wait until they are `DELETED` (or, by hand, turn deletion protection off, delete the instances, then their two security groups), then destroy. Otherwise the subnet group and the VPC cannot be deleted while those still use them.
+
 ## Cost and network tradeoff
 
 No NAT Gateway is created to avoid its fixed hourly cost. Tasks will use public subnets and public IPs in the initial sandbox design. Their security group accepts application traffic only from the ALB security group. This is a deliberate cost-versus-isolation tradeoff and is not the recommended production topology.

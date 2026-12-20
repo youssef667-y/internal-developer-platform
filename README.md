@@ -5,6 +5,8 @@ A small **internal developer platform**: "Heroku on AWS" for the teams of one co
 The core is a **Spring Boot control plane built around a reconciliation loop** (the Kubernetes controller pattern). The API only records *desired state*. A reconciler continuously drives *actual AWS state* towards it, with leases, fencing tokens, idempotent steps, rollout tracking and drift correction.
 
 > **Status: Phase 2 complete (the CV stop point of the spec).** Teams sign in with Cognito, see only their own services, and deploy, configure, roll back, read logs and open per-service Grafana dashboards from a React UI. The control plane itself runs on ECS with RDS ([demonstrated](#phase-2-the-control-plane-on-aws)). Two parts are written and checked but not yet run: the CloudFront front door, because the sandbox account cannot create distributions until AWS Support verifies it, and the GitHub Actions workflows (CI, and CD behind an approval), because the repository is not on GitHub yet. It is a sandbox: one AWS account, no real users, no production traffic. Everything listed as demonstrated was run, and nothing more is claimed.
+>
+> **Phase 3 under way:** applications with a managed PostgreSQL database are built and tested locally (fake providers, integration tests, the UI), but not yet run on AWS ([runbook](docs/runbooks/applications-and-addons.md)).
 
 ![Demo: register a service, deploy, a broken deploy while the previous revision keeps serving, one-click rollback, a refused image, environment variables and a secret, the audit log, Grafana](docs/images/phase2-demo.gif)
 
@@ -95,7 +97,8 @@ All of it through the UI ([`ui/`](ui/)) or the REST API (OpenAPI at `/swagger-ui
 | **Sign in** | Cognito hosted UI, authorization code with PKCE. Roles `viewer` < `developer` < `admin` and the tenant come from Cognito groups (`tenant-<team>`). Every query is scoped to the caller's tenant in one place; another team's service is simply "not found". ([ADR 0018](docs/adr/0018-cognito-auth-and-tenant-isolation.md)) |
 | **Register and deploy** | Image, size, port, health check, replicas. Images must come from the platform's ECR repository or a trusted registry. Status, conditions and a deployment timeline update live. |
 | **Environment variables and secrets** | Variables live in the revision. Secret values go straight to Secrets Manager, pinned by version, and are never stored in PostgreSQL or shown again ([ADR 0017](docs/adr/0017-secrets-in-secrets-manager.md)). Each change is a deployment. |
-| **Roll back** | One click to the previous good revision, or to any listed revision; rolling back twice undoes the first rollback. |
+| **Roll back** | One click to the previous good revision, or to any listed revision; rolling back twice undoes the first rollback. It brings back the previous image and configuration, not the previous data ([ADR 0022](docs/adr/0022-migrations-at-application-startup.md)). |
+| **Applications and databases** *(Phase 3, not yet run on AWS)* | Group services into an application and add a managed PostgreSQL database. A service declares what it needs; it waits until the database is available, then receives `DATABASE_URL` as a secret and a network path to it. The application is Ready only when every part is. Deleting goes in reverse order and keeps a final snapshot of every database; a lost database is reported, never recreated empty ([ADR 0021](docs/adr/0021-applications-and-the-postgres-add-on.md), [runbook](docs/runbooks/applications-and-addons.md)). |
 | **Logs** | Container output from CloudWatch Logs, filtered by time and pattern. |
 | **Metrics** | Opens the service's own Grafana dashboard, in a folder only the team can see ([ADR 0019](docs/adr/0019-observability-and-tenant-dashboards.md)). |
 | **Activity** | An append-only audit log: who changed what, and what the reconciler concluded. |
@@ -267,6 +270,7 @@ The reconciler's resources are unknown to Terraform, so a cluster that still has
 | --- | --- |
 | Phase 1 foundation: ALB, a couple of 0.25 vCPU tenant tasks, public IPv4 addresses | about $25 |
 | Phase 2 control plane: RDS `db.t4g.micro`, a 0.5 vCPU / 1 GB Fargate task, its IPv4 address, the database secret, CloudFront and S3 at demo traffic | about $37 more ([breakdown](infra/README.md#monthly-cost-of-the-always-on-additions-eu-north-1-on-demand)) |
+| Each PostgreSQL add-on (Phase 3): RDS `db.t4g.micro`, 20 GB gp3, its secret; only while a team has one, at most 2 per team | about $15 each, plus snapshot storage for deleted ones |
 | Cognito (free tier), Secrets Manager per tenant secret ($0.40) | small |
 
 The sandbox is destroyed after each session, so real spending stays at a few dollars. A budget alarm is created with the infrastructure. Main levers: no NAT gateway, Single-AZ RDS, one control plane task, and the control plane switch off by default (`control_plane_image_tag` unset). The monitoring stack runs locally in Docker.
@@ -335,7 +339,9 @@ Honest limitations:
 - **Drift recovery has downtime.** ECS will not recreate a service while the deleted one drains, so a service deleted by hand is down for 4–5 minutes.
 - **Failure detection is as slow as the ECS circuit breaker:** 5–17 minutes. The old revision serves throughout.
 - **Leases rely on clocks agreeing**, and a process paused between its lease renewal and its next AWS call could still act late (see the ADR 0014 amendment).
-- **No quotas or rate limits per tenant yet** (Phase 3).
+- **Quotas are basic:** at most 2 databases per team; no rate limits or compute quotas yet.
+- **Add-on databases sit in the public subnets** (there is no NAT gateway, ADR 0006). They are not publicly accessible and their security group admits only the services that need them, but private subnets would be the production setup.
+- **Restoring a lost database is manual** (the runbook has the steps, not yet tried on AWS).
 - **One AWS account, Single-AZ database, one control plane task.**
 
 At scale I would:
