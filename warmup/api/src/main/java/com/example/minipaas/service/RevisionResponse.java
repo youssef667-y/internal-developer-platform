@@ -1,5 +1,6 @@
 package com.example.minipaas.service;
 
+import com.example.minipaas.domain.Addon;
 import com.example.minipaas.domain.Revision;
 import java.time.Instant;
 import java.util.List;
@@ -25,11 +26,13 @@ public record RevisionResponse(
 		String healthCheckPath,
 		Map<String, String> env,
 		List<String> secrets,
+		List<AddonNeeds.NeedResponse> needs,
 		boolean desired,
 		boolean live,
 		Instant createdAt) {
 
-	static RevisionResponse from(Revision revision, UUID desiredRevisionId, UUID liveRevisionId) {
+	static RevisionResponse from(Revision revision, UUID desiredRevisionId, UUID liveRevisionId,
+			Map<UUID, Addon> addons) {
 		return new RevisionResponse(
 				revision.getId(),
 				revision.getService().getId(),
@@ -41,6 +44,7 @@ public record RevisionResponse(
 				revision.getHealthCheckPath(),
 				revision.getEnv(),
 				revision.getSecrets().keySet().stream().sorted().toList(),
+				AddonNeeds.describe(revision, addons),
 				revision.getId().equals(desiredRevisionId),
 				revision.getId().equals(liveRevisionId),
 				revision.getCreatedAt());

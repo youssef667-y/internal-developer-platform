@@ -85,6 +85,12 @@ class SecurityConfiguration {
 						.requestMatchers(HttpMethod.POST, "/me/dashboards-access").hasRole(Role.VIEWER.name())
 						// Deleting a service tears down what it runs: admins only.
 						.requestMatchers(HttpMethod.DELETE, "/services/*").hasRole(Role.ADMIN.name())
+						// Applications and add-ons (ADR 0021): deleting one deletes databases.
+						.requestMatchers(HttpMethod.DELETE, "/applications/*", "/addons/*").hasRole(Role.ADMIN.name())
+						.requestMatchers(HttpMethod.POST, "/applications", "/applications/*/addons")
+						.hasRole(Role.DEVELOPER.name())
+						.requestMatchers(HttpMethod.GET, "/applications", "/applications/**", "/addons/**")
+						.hasRole(Role.VIEWER.name())
 						.requestMatchers(HttpMethod.POST, "/services", "/services/*/deploy", "/services/*/rollback")
 						.hasRole(Role.DEVELOPER.name())
 						.requestMatchers(HttpMethod.PUT, "/services/*/env", "/services/*/secrets/*")

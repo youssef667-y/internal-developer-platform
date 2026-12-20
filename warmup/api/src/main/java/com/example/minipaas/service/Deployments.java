@@ -39,7 +39,7 @@ class Deployments {
 		draft.validate();
 		int number = revisionRepository.findHighestNumber(service.getId()) + 1;
 		Revision revision = new Revision(service, number, draft.image(), draft.cpu(), draft.memory(), draft.port(),
-				draft.healthCheckPath(), draft.env(), draft.secrets());
+				draft.healthCheckPath(), draft.env(), draft.secrets(), draft.addons());
 		return revisionRepository.saveAndFlush(revision);
 	}
 

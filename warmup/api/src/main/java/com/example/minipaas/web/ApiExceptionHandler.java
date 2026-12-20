@@ -2,6 +2,7 @@ package com.example.minipaas.web;
 
 import com.example.minipaas.service.DuplicateServiceException;
 import com.example.minipaas.service.ImageNotAllowedException;
+import com.example.minipaas.service.PlatformException;
 import com.example.minipaas.service.RevisionNotFoundException;
 import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.service.RollbackNotPossibleException;
@@ -31,6 +32,16 @@ public class ApiExceptionHandler {
 	ResponseEntity<ApiError> notFound(ServiceNotFoundException exception) {
 		return ResponseEntity.status(HttpStatus.NOT_FOUND)
 				.body(ApiError.of("SERVICE_NOT_FOUND", exception.getMessage()));
+	}
+
+	@ExceptionHandler(PlatformException.class)
+	ResponseEntity<ApiError> platform(PlatformException exception) {
+		HttpStatus status = switch (exception.kind()) {
+			case INVALID -> HttpStatus.BAD_REQUEST;
+			case NOT_FOUND -> HttpStatus.NOT_FOUND;
+			case CONFLICT -> HttpStatus.CONFLICT;
+		};
+		return ResponseEntity.status(status).body(ApiError.of(exception.code(), exception.getMessage()));
 	}
 
 	@ExceptionHandler(RevisionNotFoundException.class)

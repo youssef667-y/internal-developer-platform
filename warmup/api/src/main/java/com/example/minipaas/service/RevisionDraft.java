@@ -4,6 +4,7 @@ import com.example.minipaas.domain.Revision;
 import com.example.minipaas.domain.SecretReference;
 import com.example.minipaas.provider.ecs.FargateTaskSize;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * The content of a revision about to be created: usually the desired revision with some fields
@@ -16,21 +17,29 @@ record RevisionDraft(
 		int port,
 		String healthCheckPath,
 		Map<String, String> env,
-		Map<String, SecretReference> secrets) {
+		Map<String, SecretReference> secrets,
+		Map<String, UUID> addons) {
 
 	RevisionDraft {
 		env = env == null ? Map.of() : Map.copyOf(env);
 		secrets = secrets == null ? Map.of() : Map.copyOf(secrets);
+		addons = addons == null ? Map.of() : Map.copyOf(addons);
+	}
+
+	RevisionDraft(String image, int cpu, int memory, int port, String healthCheckPath, Map<String, String> env,
+			Map<String, SecretReference> secrets) {
+		this(image, cpu, memory, port, healthCheckPath, env, secrets, Map.of());
 	}
 
 	static RevisionDraft of(Revision revision) {
 		return new RevisionDraft(revision.getImage(), revision.getCpu(), revision.getMemory(), revision.getPort(),
-				revision.getHealthCheckPath(), revision.getEnv(), revision.getSecrets());
+				revision.getHealthCheckPath(), revision.getEnv(), revision.getSecrets(), revision.getAddons());
 	}
 
 	/**
 	 * This draft with every non-null field of the deploy request applied. Secrets are kept: they
-	 * change only through the secret endpoints.
+	 * change only through the secret endpoints. Add-ons too: the caller resolves the request's
+	 * {@code needs} and applies them with {@link #withAddons}.
 	 */
 	RevisionDraft with(DeployServiceRequest request) {
 		return new RevisionDraft(
@@ -40,15 +49,20 @@ record RevisionDraft(
 				request.port() == null ? port : request.port(),
 				request.healthCheckPath() == null ? healthCheckPath : request.healthCheckPath(),
 				request.env() == null ? env : request.env(),
-				secrets);
+				secrets,
+				addons);
 	}
 
 	RevisionDraft withEnv(Map<String, String> newEnv) {
-		return new RevisionDraft(image, cpu, memory, port, healthCheckPath, newEnv, secrets);
+		return new RevisionDraft(image, cpu, memory, port, healthCheckPath, newEnv, secrets, addons);
 	}
 
 	RevisionDraft withSecrets(Map<String, SecretReference> newSecrets) {
-		return new RevisionDraft(image, cpu, memory, port, healthCheckPath, env, newSecrets);
+		return new RevisionDraft(image, cpu, memory, port, healthCheckPath, env, newSecrets, addons);
+	}
+
+	RevisionDraft withAddons(Map<String, UUID> newAddons) {
+		return new RevisionDraft(image, cpu, memory, port, healthCheckPath, env, secrets, newAddons);
 	}
 
 	/**
@@ -64,5 +78,12 @@ record RevisionDraft(
 		}
 		FargateTaskSize.validate(cpu, memory);
 		EnvironmentVariables.validate(env, secrets.keySet());
+		addons.keySet().forEach(name -> {
+			EnvironmentVariables.validateName(name);
+			if (env.containsKey(name) || secrets.containsKey(name)) {
+				throw new IllegalArgumentException(name + " is set by an add-on; remove the variable or secret, "
+						+ "or inject the add-on under another name");
+			}
+		});
 	}
 }

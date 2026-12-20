@@ -35,6 +35,13 @@ public class AuditLog {
 		events.save(new AuditEvent(clock.instant(), lookup.tenantId(), actor.name(), action, serviceId, details));
 	}
 
+	/** An event about an application, or one of its add-ons when {@code addonId} is set. */
+	@Transactional(propagation = Propagation.MANDATORY)
+	public void recordForApplication(String action, UUID applicationId, UUID addonId, Map<String, ?> details) {
+		events.save(AuditEvent.ofApplication(clock.instant(), lookup.tenantId(), actor.name(), action, applicationId,
+				addonId, details));
+	}
+
 	@Transactional(readOnly = true)
 	public Page<AuditEventResponse> list(UUID serviceId, Pageable pageable) {
 		UUID tenantId = lookup.tenantId();

@@ -1,12 +1,15 @@
 package com.example.minipaas.service;
 
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * The name becomes part of a host name ({@code {name}-{tenantShort}.{baseDomain}}), so it must be
@@ -23,5 +26,12 @@ public record CreateServiceRequest(
 		@NotNull @Min(1) @Max(65535) Integer port,
 		@NotBlank @Size(max = 255) String healthCheckPath,
 		@NotNull @Min(1) @Max(100) Integer replicas,
-		Map<String, String> env) {
+		Map<String, String> env,
+		UUID applicationId,
+		@Valid List<AddonNeed> needs) {
+
+	public CreateServiceRequest(String name, String image, Integer cpu, Integer memory, Integer port,
+			String healthCheckPath, Integer replicas, Map<String, String> env) {
+		this(name, image, cpu, memory, port, healthCheckPath, replicas, env, null, null);
+	}
 }

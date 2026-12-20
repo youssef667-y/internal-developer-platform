@@ -32,10 +32,20 @@ final class ServiceConditions {
 	 * @param latestRevision the revision number of {@code latest}, or null
 	 */
 	static List<ConditionResponse> of(Service service, Deployment latest, Integer latestRevision) {
-		return List.of(progressing(service, latest, latestRevision), available(service), degraded(service, latest));
+		return of(service, latest, latestRevision, null);
 	}
 
-	private static ConditionResponse progressing(Service service, Deployment latest, Integer revision) {
+	/**
+	 * @param waitingFor why a pending deployment cannot start yet, such as an add-on still being
+	 *                   created (ADR 0021), or null
+	 */
+	static List<ConditionResponse> of(Service service, Deployment latest, Integer latestRevision, String waitingFor) {
+		return List.of(progressing(service, latest, latestRevision, waitingFor), available(service),
+				degraded(service, latest));
+	}
+
+	private static ConditionResponse progressing(Service service, Deployment latest, Integer revision,
+			String waitingFor) {
 		String revisionLabel = revision == null ? "the desired revision" : "revision " + revision;
 		if (service.getStatus() == ServiceStatus.DELETED) {
 			return ConditionResponse.of(PROGRESSING, false, "Deleted", "The service was deleted");
@@ -48,8 +58,9 @@ final class ServiceConditions {
 			return ConditionResponse.of(PROGRESSING, behind, behind ? "Reconciling" : "Reconciled", null);
 		}
 		return switch (latest.getStatus()) {
-			case PENDING -> ConditionResponse.of(PROGRESSING, true, "DeploymentPending",
-					"Waiting to roll out " + revisionLabel);
+			case PENDING -> waitingFor != null
+					? ConditionResponse.of(PROGRESSING, true, "WaitingForAddons", waitingFor)
+					: ConditionResponse.of(PROGRESSING, true, "DeploymentPending", "Waiting to roll out " + revisionLabel);
 			case IN_PROGRESS -> ConditionResponse.of(PROGRESSING, true, "DeploymentInProgress",
 					"Rolling out " + revisionLabel);
 			case SUCCEEDED -> service.getStatus() == ServiceStatus.DEPLOYING

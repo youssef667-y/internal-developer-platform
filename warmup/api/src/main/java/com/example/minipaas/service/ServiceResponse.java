@@ -8,6 +8,7 @@ import java.util.UUID;
 public record ServiceResponse(
 		UUID id,
 		UUID tenantId,
+		UUID applicationId,
 		String name,
 		String type,
 		String status,
@@ -32,6 +33,7 @@ public record ServiceResponse(
 		return new ServiceResponse(
 				service.getId(),
 				service.getTenantId(),
+				service.getApplicationId(),
 				service.getName(),
 				service.getType(),
 				service.getStatus().name(),

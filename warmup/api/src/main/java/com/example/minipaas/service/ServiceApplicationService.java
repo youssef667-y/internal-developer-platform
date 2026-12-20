@@ -1,5 +1,8 @@
 package com.example.minipaas.service;
 
+import com.example.minipaas.domain.Addon;
+import com.example.minipaas.domain.Application;
+import com.example.minipaas.domain.ApplicationRepository;
 import com.example.minipaas.domain.Deployment;
 import com.example.minipaas.domain.DeploymentKind;
 import com.example.minipaas.domain.DeploymentRepository;
@@ -9,8 +12,11 @@ import com.example.minipaas.domain.RevisionRepository;
 import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
 import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -29,48 +35,69 @@ public class ServiceApplicationService {
 	private final ServiceRepository serviceRepository;
 	private final RevisionRepository revisionRepository;
 	private final DeploymentRepository deploymentRepository;
+	private final ApplicationRepository applicationRepository;
 	private final ServiceLookup lookup;
 	private final Deployments deployments;
 	private final ImagePolicy imagePolicy;
 	private final AuditLog auditLog;
+	private final AddonNeeds needs;
 
 	ServiceApplicationService(
 			ServiceRepository serviceRepository,
 			RevisionRepository revisionRepository,
 			DeploymentRepository deploymentRepository,
+			ApplicationRepository applicationRepository,
 			ServiceLookup lookup,
 			Deployments deployments,
 			ImagePolicy imagePolicy,
-			AuditLog auditLog) {
+			AuditLog auditLog,
+			AddonNeeds needs) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
+		this.applicationRepository = applicationRepository;
 		this.lookup = lookup;
 		this.deployments = deployments;
 		this.imagePolicy = imagePolicy;
 		this.auditLog = auditLog;
+		this.needs = needs;
 	}
 
 	@Transactional
 	public ServiceResponse create(CreateServiceRequest request) {
 		UUID tenantId = lookup.tenantId();
+		UUID applicationId = request.applicationId();
+		if (applicationId != null) {
+			Application application = applicationRepository.findByIdAndTenantId(applicationId, tenantId)
+					.orElseThrow(() -> PlatformException.notFound("APPLICATION_NOT_FOUND",
+							"Application " + applicationId + " was not found"));
+			if (application.isDeletingOrDeleted()) {
+				throw PlatformException.conflict("APPLICATION_DELETING", "The application is being deleted");
+			}
+		}
 		if (serviceRepository.existsByTenantIdAndName(tenantId, request.name())) {
 			throw new DuplicateServiceException(request.name());
 		}
 		RevisionDraft draft = new RevisionDraft(request.image(), request.cpu(), request.memory(), request.port(),
-				request.healthCheckPath(), request.env(), Map.of());
+				request.healthCheckPath(), request.env(), Map.of(), needs.resolve(applicationId, request.needs()));
 		draft.validate();
 		imagePolicy.check(draft.image());
 
-		Service service = new Service(tenantId, request.name(), request.replicas());
+		Service service = applicationId == null
+				? new Service(tenantId, request.name(), request.replicas())
+				: new Service(tenantId, applicationId, request.name(), request.replicas());
 		serviceRepository.saveAndFlush(service);
 		Revision revision = revisionRepository.saveAndFlush(new Revision(service, 1, draft.image(), draft.cpu(),
-				draft.memory(), draft.port(), draft.healthCheckPath(), draft.env()));
+				draft.memory(), draft.port(), draft.healthCheckPath(), draft.env(), draft.secrets(), draft.addons()));
 		service.setDesiredRevision(revision.getId());
 		serviceRepository.saveAndFlush(service);
 		deploymentRepository.save(new Deployment(service.getId(), revision.getId(), DeploymentKind.CREATE));
-		auditLog.record("service.create", service.getId(),
+		Map<String, Object> details = new LinkedHashMap<>(
 				Map.of("name", service.getName(), "image", draft.image(), "replicas", service.getReplicas()));
+		if (!draft.addons().isEmpty()) {
+			details.put("addons", new TreeMap<>(draft.addons()).keySet());
+		}
+		auditLog.record("service.create", service.getId(), details);
 		return toResponse(service);
 	}
 
@@ -101,14 +128,19 @@ public class ServiceApplicationService {
 		if (request.revisionId() != null) {
 			if (request.changesRevision()) {
 				throw new IllegalArgumentException(
-						"revisionId cannot be combined with image, cpu, memory, port, healthCheckPath or env");
+						"revisionId cannot be combined with image, cpu, memory, port, healthCheckPath, env or needs");
 			}
 			revision = lookup.revision(serviceId, request.revisionId());
+			needs.requireLive(revision);
 		} else if (request.changesRevision()) {
 			if (request.image() != null) {
 				imagePolicy.check(request.image());
 			}
-			revision = deployments.saveNextRevision(service, RevisionDraft.of(lookup.desiredRevision(service)).with(request));
+			RevisionDraft draft = RevisionDraft.of(lookup.desiredRevision(service)).with(request);
+			if (request.needs() != null) {
+				draft = draft.withAddons(needs.resolve(service.getApplicationId(), request.needs()));
+			}
+			revision = deployments.saveNextRevision(service, draft);
 		} else if (request.replicas() != null) {
 			revision = lookup.desiredRevision(service);
 		} else {
@@ -153,6 +185,7 @@ public class ServiceApplicationService {
 							"No earlier revision of the service was ever deployed successfully"));
 			target = lookup.revision(serviceId, previous.getRevisionId());
 		}
+		needs.requireLive(target);
 
 		DeploymentResponse deployment = deployments.start(service, target, service.getReplicas(), DeploymentKind.ROLLBACK);
 		auditLog.record("service.rollback", serviceId,
@@ -172,15 +205,17 @@ public class ServiceApplicationService {
 	public Page<RevisionResponse> revisions(UUID serviceId, Pageable pageable) {
 		Service service = lookup.service(serviceId);
 		UUID liveRevisionId = liveRevisionId(serviceId);
-		return revisionRepository.findByServiceId(serviceId, pageable)
-				.map(revision -> RevisionResponse.from(revision, service.getDesiredRevisionId(), liveRevisionId));
+		Page<Revision> page = revisionRepository.findByServiceId(serviceId, pageable);
+		Map<UUID, Addon> addons = needs.addonsOf(page.getContent());
+		return page.map(revision -> RevisionResponse.from(revision, service.getDesiredRevisionId(), liveRevisionId, addons));
 	}
 
 	@Transactional(readOnly = true)
 	public RevisionResponse revision(UUID serviceId, UUID revisionId) {
 		Service service = lookup.service(serviceId);
-		return RevisionResponse.from(
-				lookup.revision(serviceId, revisionId), service.getDesiredRevisionId(), liveRevisionId(serviceId));
+		Revision revision = lookup.revision(serviceId, revisionId);
+		return RevisionResponse.from(revision, service.getDesiredRevisionId(), liveRevisionId(serviceId),
+				needs.addonsOf(List.of(revision)));
 	}
 
 	@Transactional
@@ -218,11 +253,18 @@ public class ServiceApplicationService {
 				Stream.of(service.getDesiredRevisionId(), liveRevisionId, latestRevisionId)
 						.filter(Objects::nonNull)
 						.toList());
+		String waitingFor = null;
+		if (latest != null && latest.getStatus() == DeploymentStatus.PENDING) {
+			Revision pending = revisionRepository.findById(latest.getRevisionId()).orElse(null);
+			if (pending != null && !pending.getAddons().isEmpty()) {
+				waitingFor = AddonNeeds.waitingFor(pending, needs.addonsOf(List.of(pending)));
+			}
+		}
 		return ServiceResponse.from(
 				service,
 				numberOf(numbers, service.getDesiredRevisionId()),
 				numberOf(numbers, liveRevisionId),
-				ServiceConditions.of(service, latest, numberOf(numbers, latestRevisionId)));
+				ServiceConditions.of(service, latest, numberOf(numbers, latestRevisionId), waitingFor));
 	}
 
 	private static Integer numberOf(Map<UUID, Integer> numbers, UUID revisionId) {
