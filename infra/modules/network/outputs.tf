@@ -13,3 +13,7 @@ output "alb_security_group_id" {
 output "task_security_group_id" {
   value = aws_security_group.tasks.id
 }
+
+output "addons_db_subnet_group_name" {
+  value = aws_db_subnet_group.addons.name
+}

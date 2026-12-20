@@ -116,3 +116,13 @@ resource "aws_security_group" "tasks" {
     Name = "${var.name}-tasks"
   })
 }
+
+# Where the PostgreSQL add-ons of tenant applications are created (Phase 3, ADR 0021). Free; the
+# instances are created by the control plane, never publicly accessible, and reachable only from
+# the services that need them (each add-on gets its own security groups).
+resource "aws_db_subnet_group" "addons" {
+  name        = "${var.name}-addons"
+  description = "Tenant database add-ons"
+  subnet_ids  = aws_subnet.public[*].id
+  tags        = var.tags
+}

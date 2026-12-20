@@ -26,3 +26,13 @@ variable "listener_arn" {
   type        = string
   description = "The platform listener; the control plane may add rules to it and change only the rules it tagged."
 }
+
+variable "vpc_id" {
+  type        = string
+  description = "The platform VPC; add-on security groups are created in it only."
+}
+
+variable "addons_db_subnet_group_name" {
+  type        = string
+  description = "The DB subnet group add-on databases are created in."
+}

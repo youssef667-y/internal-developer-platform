@@ -14,6 +14,13 @@ locals {
   # Tenant secrets are named paas/{tenantId}/{serviceId}/{NAME} (Phase 2). Secrets Manager adds a
   # random suffix to every ARN, hence the trailing wildcard.
   tenant_secrets_arn = "arn:aws:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:paas/*"
+
+  # Add-ons (Phase 3, ADR 0021): RDS instances and their final snapshots are named paas-*, and
+  # their credentials are the secrets paas/{tenantId}/addons/{addonId}.
+  addon_instances_arn = "arn:aws:rds:${local.region}:${local.account_id}:db:paas-*"
+  addon_snapshots_arn = "arn:aws:rds:${local.region}:${local.account_id}:snapshot:paas-*"
+  addon_secrets_arn   = "arn:aws:secretsmanager:${local.region}:${local.account_id}:secret:paas/*/addons/*"
+  security_groups_arn = "arn:aws:ec2:${local.region}:${local.account_id}:security-group/*"
 }
 
 data "aws_iam_policy_document" "ecs_task_assume_role" {
@@ -226,7 +233,7 @@ data "aws_iam_policy_document" "control_plane" {
   }
 
   # Tenant secrets (Phase 2). Writes are limited to the paas/ name prefix and to secrets tagged
-  # managed-by=paas; the control plane never reads a secret value back.
+  # managed-by=paas; the control plane never reads a tenant's secret value back.
   statement {
     sid       = "CreateTaggedTenantSecrets"
     effect    = "Allow"
@@ -275,6 +282,147 @@ data "aws_iam_policy_document" "control_plane" {
     effect    = "Allow"
     actions   = ["logs:FilterLogEvents"]
     resources = ["${var.services_log_group_arn}:*"]
+  }
+
+  # --- Add-ons (Phase 3, ADR 0021) ----------------------------------------------------------
+
+  # Creating an instance touches the instance (which must be tagged managed-by=paas at creation),
+  # the add-on subnet group, and the default parameter and option groups.
+  statement {
+    sid       = "CreateTaggedAddonInstances"
+    effect    = "Allow"
+    actions   = ["rds:CreateDBInstance", "rds:AddTagsToResource"]
+    resources = [local.addon_instances_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  statement {
+    sid     = "CreateAddonInstancesInTheAddonSubnetGroup"
+    effect  = "Allow"
+    actions = ["rds:CreateDBInstance"]
+    resources = [
+      "arn:aws:rds:${local.region}:${local.account_id}:subgrp:${var.addons_db_subnet_group_name}",
+      "arn:aws:rds:${local.region}:${local.account_id}:pg:default.postgres*",
+      "arn:aws:rds:${local.region}:${local.account_id}:og:default:postgres-*",
+    ]
+  }
+
+  # Turning deletion protection off and deleting happen only after an admin confirmed the
+  # deletion in the platform, and only for instances the platform tagged.
+  statement {
+    sid       = "ModifyAndDeleteOwnAddonInstances"
+    effect    = "Allow"
+    actions   = ["rds:ModifyDBInstance", "rds:DeleteDBInstance", "rds:CreateDBSnapshot"]
+    resources = [local.addon_instances_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  # The final snapshot taken by every deletion; snapshots are never deleted by the platform.
+  statement {
+    sid       = "TakeFinalSnapshots"
+    effect    = "Allow"
+    actions   = ["rds:CreateDBSnapshot", "rds:AddTagsToResource"]
+    resources = [local.addon_snapshots_arn]
+  }
+
+  statement {
+    sid       = "DescribeAddonInstances"
+    effect    = "Allow"
+    actions   = ["rds:DescribeDBInstances"]
+    resources = ["*"]
+  }
+
+  # Each add-on has two security groups in the platform VPC, tagged at creation.
+  statement {
+    sid       = "CreateTaggedSecurityGroupsInThePlatformVpc"
+    effect    = "Allow"
+    actions   = ["ec2:CreateSecurityGroup"]
+    resources = ["arn:aws:ec2:${local.region}:${local.account_id}:vpc/${var.vpc_id}"]
+  }
+
+  statement {
+    sid       = "CreateSecurityGroupsOnlyWithTags"
+    effect    = "Allow"
+    actions   = ["ec2:CreateSecurityGroup"]
+    resources = [local.security_groups_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  statement {
+    sid       = "TagSecurityGroupsWhenCreated"
+    effect    = "Allow"
+    actions   = ["ec2:CreateTags"]
+    resources = [local.security_groups_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "ec2:CreateAction"
+      values   = ["CreateSecurityGroup"]
+    }
+  }
+
+  statement {
+    sid       = "ManageOwnSecurityGroups"
+    effect    = "Allow"
+    actions   = ["ec2:AuthorizeSecurityGroupIngress", "ec2:DeleteSecurityGroup"]
+    resources = [local.security_groups_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  statement {
+    sid       = "DescribeSecurityGroups"
+    effect    = "Allow"
+    actions   = ["ec2:DescribeSecurityGroups"]
+    resources = ["*"]
+  }
+
+  # The one secret value the control plane reads: credentials it generated itself for an add-on,
+  # to write the connection string once the instance exists. Tenants' own secrets stay write-only.
+  statement {
+    sid       = "ReadOwnAddonCredentials"
+    effect    = "Allow"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [local.addon_secrets_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "secretsmanager:ResourceTag/managed-by"
+      values   = ["paas"]
+    }
+  }
+
+  # RDS creates its service-linked role on the first instance of an account.
+  statement {
+    sid       = "CreateTheRdsServiceLinkedRole"
+    effect    = "Allow"
+    actions   = ["iam:CreateServiceLinkedRole"]
+    resources = ["arn:aws:iam::${local.account_id}:role/aws-service-role/rds.amazonaws.com/AWSServiceRoleForRDS"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:AWSServiceName"
+      values   = ["rds.amazonaws.com"]
+    }
   }
 
   statement {

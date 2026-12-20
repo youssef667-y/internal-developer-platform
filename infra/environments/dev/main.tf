@@ -58,6 +58,8 @@ module "iam" {
   services_log_group_arn               = module.ecs_cluster.services_log_group_arn
   cluster_name                         = module.ecs_cluster.cluster_name
   listener_arn                         = module.alb.listener_arn
+  vpc_id                               = module.network.vpc_id
+  addons_db_subnet_group_name          = module.network.addons_db_subnet_group_name
   tags                                 = local.common_tags
 }
 
@@ -170,18 +172,20 @@ module "control_plane" {
 
   # The same settings a laptop control plane uses (warmup/README.md), for tenant services.
   environment = merge({
-    PROVIDER_TYPE                   = "ecs"
-    PROVIDER_ECS_REGION             = var.aws_region
-    PROVIDER_ECS_CLUSTER            = module.ecs_cluster.cluster_name
-    PROVIDER_ECS_SUBNETS            = join(",", module.network.public_subnet_ids)
-    PROVIDER_ECS_SECURITY_GROUPS    = module.network.task_security_group_id
-    PROVIDER_ECS_EXECUTION_ROLE_ARN = module.iam.execution_role_arn
-    PROVIDER_ECS_LOG_GROUP          = module.ecs_cluster.services_log_group_name
-    PROVIDER_ECS_VPC_ID             = module.network.vpc_id
-    PROVIDER_ECS_LISTENER_ARN       = module.alb.listener_arn
-    AUTH_ALLOWED_ORIGINS            = local.aws_frontend ? module.frontend[0].url : join(",", [for url in var.ui_urls : trimsuffix(url, "/")])
-    RECONCILER_SCHEDULING_ENABLED   = "true"
-    PLATFORM_IMAGES_ALLOWED         = join(",", concat([module.ecr.repository_url], var.allowed_images))
+    PROVIDER_TYPE                      = "ecs"
+    PROVIDER_ECS_REGION                = var.aws_region
+    PROVIDER_ECS_CLUSTER               = module.ecs_cluster.cluster_name
+    PROVIDER_ECS_SUBNETS               = join(",", module.network.public_subnet_ids)
+    PROVIDER_ECS_SECURITY_GROUPS       = module.network.task_security_group_id
+    PROVIDER_ECS_EXECUTION_ROLE_ARN    = module.iam.execution_role_arn
+    PROVIDER_ECS_LOG_GROUP             = module.ecs_cluster.services_log_group_name
+    PROVIDER_ECS_VPC_ID                = module.network.vpc_id
+    PROVIDER_ECS_LISTENER_ARN          = module.alb.listener_arn
+    PROVIDER_RDS_SUBNET_GROUP          = module.network.addons_db_subnet_group_name
+    PROVIDER_RDS_BACKUP_RETENTION_DAYS = tostring(var.database_backup_retention_days)
+    AUTH_ALLOWED_ORIGINS               = local.aws_frontend ? module.frontend[0].url : join(",", [for url in var.ui_urls : trimsuffix(url, "/")])
+    RECONCILER_SCHEDULING_ENABLED      = "true"
+    PLATFORM_IMAGES_ALLOWED            = join(",", concat([module.ecr.repository_url], var.allowed_images))
     }, var.base_domain == "" ? {} : {
     PROVIDER_ECS_BASE_DOMAIN = var.base_domain
   })
