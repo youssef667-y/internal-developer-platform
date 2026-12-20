@@ -7,9 +7,9 @@ and the managed PostgreSQL databases (**add-ons**) they need. A service declares
 the database, waits for it, injects its connection string as a secret, opens the network path
 between the two, and deletes everything in reverse order, with a final snapshot of every database.
 
-**Status:** run locally with the fake providers, in the integration tests and through the UI. The
-RDS provider is unit-tested against mocked AWS clients. **It has not run on AWS yet**; the AWS
-section below is what to check when it does.
+**Status:** run locally with the fake providers, in the integration tests and through the UI, and
+on AWS on 2026-12-20 ([results](../../README.md#phase-3-an-application-with-a-postgresql-database)).
+Restoring a lost database (below) has not been tried yet.
 
 ## What a team sees
 
@@ -18,7 +18,7 @@ section below is what to check when it does.
 | Create an application | `POST /applications {"name": "shop"}`. Free. |
 | Add a database | `POST /applications/{id}/addons {"name": "db"}`: `CREATING` for several minutes. One plan, `small`: `db.t4g.micro`, 20 GB gp3, PostgreSQL 16, private, encrypted, deletion protection on, about **$15 a month**. At most 2 per team (`PLATFORM_ADDONS_MAX_PER_TENANT`). |
 | Add a service that needs it | `POST /services` with `applicationId` and `needs`. Its first deployment waits, with no AWS call, until the database is `AVAILABLE`; the service shows `Progressing: WaitingForAddons`. |
-| Run | The task gets `DATABASE_URL=postgresql://app:…@host:5432/db?sslmode=require` from Secrets Manager, and the database's *clients* security group. Nobody sees the password. |
+| Run | The task gets `DATABASE_URL=postgresql://app:…@host:5432/app_db?sslmode=require` from Secrets Manager, and the database's *clients* security group. Nobody sees the password. The database inside PostgreSQL is `app_<name>`: RDS refuses some names, `db` among them. |
 | Delete | Admin only, `?confirm=<name>`. Services first, then each database once no live service needs it, each with a final snapshot that is kept. |
 
 The application is **Ready** only when every component is: each service runs its desired
@@ -109,7 +109,7 @@ deletion with the 7-day recovery window. The platform never deletes snapshots: t
 page lists them under **Final snapshots**, and an operator deletes them by hand when the data is
 no longer needed (snapshot storage is billed).
 
-## On AWS: what to check on the first run
+## On AWS
 
 The infrastructure (`infra/`) creates the subnet group `<name>-addons` and gives the control plane
 the permissions below; the control plane gets `PROVIDER_RDS_SUBNET_GROUP` and
@@ -124,16 +124,19 @@ The control plane can only:
 - read the value of a secret only for the add-on credentials it generated (tenants' own secrets
   stay write-only).
 
-To check, in order:
+The acceptance run, as done on 2026-12-20 with the [notes example](../../examples/notes/):
 
-1. Create an application and a database: the RDS instance appears, private, encrypted, with
-   deletion protection and the tags; the secret `paas/<tenant>/addons/<id>` exists.
-2. After about 5–10 minutes the add-on is `AVAILABLE` and the secret has a `url` key.
-3. A service needing it starts, its task definition has `DATABASE_URL` from `<secret arn>:url::`,
-   and its tasks have the add-on's clients group. An app that writes and reads data (a notes app)
-   proves the connection.
-4. Delete the application: the service goes, then the database, leaving the final snapshot; both
-   security groups and (after 7 days) the secret go.
+1. Push the notes image to the platform's tenant ECR repository (`terraform output ecr_repository_url`),
+   tagged `notes-1.0.0`.
+2. In the UI, as a developer: create an application, add a database `db`, add a service `notes`
+   with that image, 0.5 vCPU, port 8080, health check `/`, needing `db`. The service waits; the
+   RDS instance appears, private, encrypted, protected, tagged; about 4 minutes later the add-on
+   is `AVAILABLE`, then the service runs and the application is `Ready`.
+3. Write notes with `curl -H "Host: <service host>" http://<alb>/notes -d '{"text":"…"}'`, stop
+   the service's task with `aws ecs stop-task`, and read `/notes` again once the replacement
+   serves: the notes are there, written by the old task.
+4. As an admin, delete the application: the service goes, then the database with its final
+   snapshot, then both security groups; the secret is scheduled for deletion.
 5. Destroy the environment. **Delete the final snapshots only after checking them, by hand.**
 
 Cost of the run: each database is about $0.02 an hour while it exists, and its snapshot storage

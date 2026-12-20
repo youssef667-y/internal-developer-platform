@@ -78,6 +78,10 @@ aws ecr get-login-password | docker login --username AWS --password-stdin $repo.
 docker build -t "${repo}:${tag}" ..\..\..\warmup; docker push "${repo}:${tag}"
 terraform apply -var "control_plane_image_tag=$tag" -var 'tenants=["dev","other"]'
 
+# A later image: Terraform registers the new task definition but leaves the running service to CD
+# (ignore_changes); roll it out as cd.yml does:
+#   aws ecs update-service --cluster mini-paas-dev --service mini-paas-dev-control-plane --task-definition mini-paas-dev-control-plane
+
 cd ..\..\..\ui; npm run build
 aws s3 sync dist "s3://$(terraform -chdir=..\infra\environments\dev output -raw ui_bucket_name)" --exclude config.json
 terraform -chdir=..\infra\environments\dev output ui_url

@@ -144,7 +144,7 @@ CloudFront's URL is added to the Cognito app client's callback and sign-out URLs
 
 Two account restrictions can get in the way, and each has a setting:
 
-- **New AWS accounts cannot create CloudFront distributions** until AWS Support verifies them ("Your account must be verified before you can add new CloudFront resources"). Until then, set `cloudfront_enabled = false`. The control plane still runs, but its API answers only requests that carry the origin header (`terraform output -raw api_origin_header`), and the UI runs elsewhere, for example with `npm run dev` ([runbook](../docs/runbooks/phase2-demo.md#b-on-aws)). Without CloudFront and without a domain, tokens and the header travel over plain HTTP all the way to the ALB: use this mode only for short demos with test users.
+- **New AWS accounts cannot create CloudFront distributions** until AWS Support verifies them ("Your account must be verified before you can add new CloudFront resources"); the sandbox account was verified in December 2026, after a support case. Until then, set `cloudfront_enabled = false`. The control plane still runs, but its API answers only requests that carry the origin header (`terraform output -raw api_origin_header`), and the UI runs elsewhere, for example with `npm run dev` ([runbook](../docs/runbooks/phase2-demo.md#b-on-aws)). Without CloudFront and without a domain, tokens and the header travel over plain HTTP all the way to the ALB: use this mode only for short demos with test users.
 - **Accounts on the AWS free plan** allow at most one day of automated RDS backups: set `database_backup_retention_days = 1`.
 
 ### First deployment
@@ -159,6 +159,8 @@ docker build -t "${repo}:${tag}" ..\..\..\warmup
 docker push "${repo}:${tag}"
 terraform apply -var "control_plane_image_tag=$tag"   # or set it in terraform.tfvars; RDS takes about 10 minutes
 ```
+
+A later `control_plane_image_tag` only registers a new task definition: the service's task definition is left to CD (`ignore_changes`), so that Terraform and CD never fight over it. Without CD, roll it out the way `cd.yml` does: `aws ecs update-service --cluster <cluster> --service <name>-control-plane --task-definition <name>-control-plane`.
 
 Then publish the UI once (CD does it afterwards) and add users as described in [Users and teams](#users-and-teams-cognito):
 

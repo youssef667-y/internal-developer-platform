@@ -4,9 +4,7 @@ A small **internal developer platform**: "Heroku on AWS" for the teams of one co
 
 The core is a **Spring Boot control plane built around a reconciliation loop** (the Kubernetes controller pattern). The API only records *desired state*. A reconciler continuously drives *actual AWS state* towards it, with leases, fencing tokens, idempotent steps, rollout tracking and drift correction.
 
-> **Status: Phase 2 complete (the CV stop point of the spec).** Teams sign in with Cognito, see only their own services, and deploy, configure, roll back, read logs and open per-service Grafana dashboards from a React UI. The control plane itself runs on ECS with RDS ([demonstrated](#phase-2-the-control-plane-on-aws)). Two parts are written and checked but not yet run: the CloudFront front door, because the sandbox account cannot create distributions until AWS Support verifies it, and the GitHub Actions workflows (CI, and CD behind an approval), because the repository is not on GitHub yet. It is a sandbox: one AWS account, no real users, no production traffic. Everything listed as demonstrated was run, and nothing more is claimed.
->
-> **Phase 3 under way:** applications with a managed PostgreSQL database are built and tested locally (fake providers, integration tests, the UI), but not yet run on AWS ([runbook](docs/runbooks/applications-and-addons.md)).
+> **Status: Phase 2 complete (the CV stop point of the spec), and the first Phase 3 item done.** Teams sign in with Cognito, see only their own services, and deploy, configure, roll back, read logs and open per-service Grafana dashboards from a React UI served by CloudFront. The control plane itself runs on ECS with RDS ([demonstrated](#phase-2-the-control-plane-on-aws)). Applications can now have a managed PostgreSQL database: an app kept its data across a task restart and was deleted with a final snapshot, on AWS ([demonstrated](#phase-3-an-application-with-a-postgresql-database)). Written and checked but not yet run: the GitHub Actions workflows (CI, and CD behind an approval), because the repository is not on GitHub yet. It is a sandbox: one AWS account, no real users, no production traffic. Everything listed as demonstrated was run, and nothing more is claimed.
 
 ![Demo: register a service, deploy, a broken deploy while the previous revision keeps serving, one-click rollback, a refused image, environment variables and a secret, the audit log, Grafana](docs/images/phase2-demo.gif)
 
@@ -98,7 +96,7 @@ All of it through the UI ([`ui/`](ui/)) or the REST API (OpenAPI at `/swagger-ui
 | **Register and deploy** | Image, size, port, health check, replicas. Images must come from the platform's ECR repository or a trusted registry. Status, conditions and a deployment timeline update live. |
 | **Environment variables and secrets** | Variables live in the revision. Secret values go straight to Secrets Manager, pinned by version, and are never stored in PostgreSQL or shown again ([ADR 0017](docs/adr/0017-secrets-in-secrets-manager.md)). Each change is a deployment. |
 | **Roll back** | One click to the previous good revision, or to any listed revision; rolling back twice undoes the first rollback. It brings back the previous image and configuration, not the previous data ([ADR 0022](docs/adr/0022-migrations-at-application-startup.md)). |
-| **Applications and databases** *(Phase 3, not yet run on AWS)* | Group services into an application and add a managed PostgreSQL database. A service declares what it needs; it waits until the database is available, then receives `DATABASE_URL` as a secret and a network path to it. The application is Ready only when every part is. Deleting goes in reverse order and keeps a final snapshot of every database; a lost database is reported, never recreated empty ([ADR 0021](docs/adr/0021-applications-and-the-postgres-add-on.md), [runbook](docs/runbooks/applications-and-addons.md)). |
+| **Applications and databases** *(Phase 3)* | Group services into an application and add a managed PostgreSQL database. A service declares what it needs; it waits until the database is available, then receives `DATABASE_URL` as a secret and a network path to it. The application is Ready only when every part is. Deleting goes in reverse order and keeps a final snapshot of every database; a lost database is reported, never recreated empty ([ADR 0021](docs/adr/0021-applications-and-the-postgres-add-on.md), [runbook](docs/runbooks/applications-and-addons.md)). |
 | **Logs** | Container output from CloudWatch Logs, filtered by time and pattern. |
 | **Metrics** | Opens the service's own Grafana dashboard, in a folder only the team can see ([ADR 0019](docs/adr/0019-observability-and-tenant-dashboards.md)). |
 | **Activity** | An append-only audit log: who changed what, and what the reconciler concluded. |
@@ -179,7 +177,27 @@ On 2026-12-18 in the same account: the control plane on Fargate with RDS, and tw
 | **Audit** | Every change was recorded with the user's name (`alice`), and every outcome as `reconciler`. The secret's value appeared nowhere. |
 | **Stop the control plane mid-deploy** | `aws ecs stop-task` on the control plane's only task, 3 s after a tenant deployment went `IN_PROGRESS`. ECS started a replacement and the API answered again after 94 s. The new instance took over the rollout and marked it `SUCCEEDED` 166 s after the stop. Exactly one new task definition was registered for the revision. |
 
-Not demonstrated yet: CloudFront and the S3-hosted UI (blocked on the account verification), the GitHub Actions workflows (the repository is not on GitHub), and Grafana on AWS (monitoring runs locally).
+On 2026-12-20, once AWS Support had verified the account, the same environment ran **with CloudFront**:
+
+| Scenario | What happened |
+|---|---|
+| **The front door** | The distribution was created in 3.5 minutes. The UI is served over HTTPS from the private S3 bucket, and `/api/*` reaches the control plane (401 without a token). Straight to the ALB, the API still answers only the listener's 404. |
+| **Sign-in through CloudFront** | It failed at first: Cognito refused the redirect with "Client is not enabled for OAuth2.0 flows". Cognito matches redirect URLs exactly, and Terraform registered the CloudFront URL without the trailing slash the UI sends. Fixed in Terraform; then alice and an admin of team `dev` signed in through the hosted UI (bob's checks used tokens from the CLI). |
+
+Not demonstrated yet: the GitHub Actions workflows (the repository is not on GitHub) and Grafana on AWS (monitoring runs locally).
+
+### Phase 3: an application with a PostgreSQL database
+
+Also on 2026-12-20, through the CloudFront UI: an application `shop` with a database `db`, and the [notes example](examples/notes/) needing it, an app that keeps notes in PostgreSQL and migrates its schema with Flyway at startup. The spec's acceptance test for this item: *an app persists data across task restarts; deleting the app takes a final snapshot* ([runbook](docs/runbooks/applications-and-addons.md#on-aws)).
+
+| Scenario | What happened |
+|---|---|
+| **Creating the database** | It failed at first, and the failure was contained: RDS refused the database name `db` as reserved. The add-on showed `DEGRADED` with that error and retried with backoff, while the service waited (`WaitingForAddons`) without touching AWS. Fixed by naming the database `app_<name>`; after the new control plane rolled out, the next retry created the instance, available about 4 minutes later. |
+| **The instance** | `db.t4g.micro`, PostgreSQL 16, 20 GB gp3, not publicly accessible, encrypted, deletion protection on, in the add-on subnet group, tagged `managed-by=paas` with its tenant, application and add-on. Its security group admits port 5432 only from the add-on's *clients* group, which the notes service carried next to the platform's task group. The task definition referenced the secret's `url` key, unpinned. |
+| **Wiring** | The service started about a minute after the database became available, and the application turned `Ready` (`AllComponentsReady`). |
+| **Data across a task restart** | Three notes were written through the ALB by task `ip-10-42-3-250`. That task was stopped with `aws ecs stop-task`; the replacement `ip-10-42-24-90` was serving 40 s later and returned the three notes, each still marked as written by the stopped task. |
+| **Isolation and roles** | To bob (team `other`), the application, the database and the service were all 404, and deleting the database 404. alice (a `developer`) got 403 deleting the application. |
+| **Deleting the application** | Requested by an admin in the UI with the name as confirmation. The ECS service was drained and gone first (about 3 minutes); then deletion protection was turned off and the instance deleted with the final snapshot `paas-db-528eeae2cfa0-final-20261220185926`; then both security groups were deleted and the credentials secret scheduled for deletion (7-day window). The application was `DELETED` about 8 minutes after the request, and its page lists the snapshot as kept. |
 
 ![A service on AWS after a rollback](docs/images/ui-overview-aws.png)
 
