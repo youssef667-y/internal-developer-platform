@@ -242,7 +242,7 @@ function AddDatabase({ application }: { application: Application }) {
     <Card title="Add a PostgreSQL database">
       {canDevelop ? (
         <form className="space-y-3" onSubmit={submit}>
-          <Field label="Name" hint="Also the database name inside PostgreSQL (with _ for -).">
+          <Field label="Name" hint="Inside PostgreSQL the database is app_<name>, with _ for -.">
             <Input
               required
               value={name}

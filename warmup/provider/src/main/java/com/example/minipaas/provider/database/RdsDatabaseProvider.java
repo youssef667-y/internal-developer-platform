@@ -284,6 +284,7 @@ public class RdsDatabaseProvider implements DatabaseProvider, AutoCloseable {
 			return;
 		}
 		ObjectNode updated = ((ObjectNode) current.deepCopy())
+				.put("dbname", spec.databaseName())
 				.put("host", host)
 				.put("port", port)
 				.put(URL_KEY, url);

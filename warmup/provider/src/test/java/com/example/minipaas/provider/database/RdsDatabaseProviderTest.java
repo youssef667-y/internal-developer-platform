@@ -152,7 +152,7 @@ class RdsDatabaseProviderTest {
 		CreateDbInstanceRequest sent = request.getValue();
 		assertThat(sent.dbInstanceIdentifier()).isEqualTo("paas-orders-db-111111112222");
 		assertThat(sent.masterUserPassword()).isEqualTo(credentials.get("password").asText());
-		assertThat(sent.dbName()).isEqualTo("orders_db");
+		assertThat(sent.dbName()).isEqualTo("app_orders_db");
 		assertThat(sent.publiclyAccessible()).isFalse();
 		assertThat(sent.storageEncrypted()).isTrue();
 		assertThat(sent.deletionProtection()).isTrue();
@@ -162,6 +162,18 @@ class RdsDatabaseProviderTest {
 		assertThat(sent.vpcSecurityGroupIds()).containsExactly("sg-paas-orders-db-111111112222-db");
 		assertThat(sent.tags()).extracting(tag -> tag.key() + "=" + tag.value())
 				.contains("managed-by=paas", "addon=" + SPEC.addonId(), "tenant=" + SPEC.tenantId());
+	}
+
+	@Test
+	void neverAsksForADatabaseNameRdsReserves() {
+		DatabaseSpec db = new DatabaseSpec(SPEC.addonId(), SPEC.tenantId(), SPEC.applicationId(), "db",
+				"paas-db-111111112222", "small");
+
+		provider.ensureDatabase(db, true);
+
+		ArgumentCaptor<CreateDbInstanceRequest> request = ArgumentCaptor.forClass(CreateDbInstanceRequest.class);
+		verify(rds).createDBInstance(request.capture());
+		assertThat(request.getValue().dbName()).isEqualTo("app_db");
 	}
 
 	@Test
@@ -193,7 +205,7 @@ class RdsDatabaseProviderTest {
 		assertThat(state.clientSecurityGroupRef()).isEqualTo("sg-paas-orders-db-111111112222-clients");
 		JsonNode written = json.readTree(secretValue.get());
 		assertThat(written.get("url").asText()).isEqualTo("postgresql://app:" + written.get("password").asText()
-				+ "@db.example.eu-north-1.rds.amazonaws.com:5432/orders_db?sslmode=require");
+				+ "@db.example.eu-north-1.rds.amazonaws.com:5432/app_orders_db?sslmode=require");
 
 		provider.ensureDatabase(SPEC, true);
 		verify(secrets, org.mockito.Mockito.times(1)).putSecretValue(any(PutSecretValueRequest.class));

@@ -117,7 +117,7 @@ class ApplicationsAndAddonsTests {
 			assertThat(binding.connectionSecretRef()).endsWith("/addons/" + db + ":url::");
 			assertThat(binding.clientSecurityGroupRef()).startsWith("sg-fake-");
 		});
-		assertThat(databases.connectionString(db)).startsWith("postgresql://app:").endsWith("/" + name("db").replace('-', '_') + "?sslmode=require");
+		assertThat(databases.connectionString(db)).startsWith("postgresql://app:").endsWith("/app_" + name("db").replace('-', '_') + "?sslmode=require");
 
 		application = get("/applications/" + app);
 		assertThat(application.get("state").asText()).isEqualTo("READY");

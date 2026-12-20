@@ -25,8 +25,12 @@ public record DatabaseSpec(
 		}
 	}
 
-	/** The database created inside the instance: the add-on's name, as a SQL identifier. */
+	/**
+	 * The database created inside the instance: {@code app_} and the add-on's name, as a SQL
+	 * identifier. The prefix matters: RDS refuses names it reserves, such as {@code db}, which is
+	 * the name most teams choose for their first database.
+	 */
 	public String databaseName() {
-		return name.replace('-', '_');
+		return "app_" + name.replace('-', '_');
 	}
 }
