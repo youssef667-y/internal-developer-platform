@@ -133,8 +133,9 @@ public class ApplicationService {
 			throw PlatformException.invalid("INVALID_REQUEST", "Unknown plan '" + plan + "'; only small exists");
 		}
 		UUID tenantId = application.getTenantId();
-		if (addons.existsByTenantIdAndNameAndStatusNot(tenantId, request.name(), AddonStatus.DELETED)) {
-			throw PlatformException.conflict("ADDON_NAME_EXISTS", "An add-on named '" + request.name() + "' already exists");
+		if (addons.findByApplicationIdAndNameAndStatusNot(applicationId, request.name(), AddonStatus.DELETED).isPresent()) {
+			throw PlatformException.conflict("ADDON_NAME_EXISTS",
+					"The application already has an add-on named '" + request.name() + "'");
 		}
 		if (addons.countByTenantIdAndStatusNot(tenantId, AddonStatus.DELETED) >= maxAddonsPerTenant) {
 			throw PlatformException.conflict("QUOTA_EXCEEDED", "A team can have at most " + maxAddonsPerTenant
@@ -225,7 +226,12 @@ public class ApplicationService {
 					addon.getType(), addon.getStatus().name(), addon.getStatus() == AddonStatus.AVAILABLE,
 					AwsCalls.maskAccountIds(addon.getLastError()), null, List.of()));
 		}
-		return ApplicationConditions.response(application, components);
+		List<ApplicationResponse.FinalSnapshotResponse> finalSnapshots = addons
+				.findByApplicationIdAndFinalSnapshotNameNotNullOrderByCreatedAt(application.getId()).stream()
+				.map(addon -> new ApplicationResponse.FinalSnapshotResponse(addon.getName(), addon.getFinalSnapshotName(),
+						addon.getStatus() == AddonStatus.DELETED))
+				.toList();
+		return ApplicationConditions.response(application, components, finalSnapshots);
 	}
 
 	private static ApplicationResponse.ComponentResponse serviceComponent(
@@ -233,7 +239,8 @@ public class ApplicationService {
 		boolean ready = service.getStatus() == ServiceStatus.RUNNING
 				&& service.getObservedGeneration() >= service.getGeneration();
 		String message = service.getLastError();
-		if (message == null && !ready && revision != null) {
+		// A service being deleted is not waiting for anything, even when its add-ons go with it.
+		if (message == null && !ready && revision != null && service.getStatus() != ServiceStatus.DELETING) {
 			message = AddonNeeds.waitingFor(revision, needed);
 		}
 		return new ApplicationResponse.ComponentResponse("service", service.getId(), service.getName(), WEB_SERVICE,

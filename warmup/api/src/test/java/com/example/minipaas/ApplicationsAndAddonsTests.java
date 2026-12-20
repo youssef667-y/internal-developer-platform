@@ -167,6 +167,11 @@ class ApplicationsAndAddonsTests {
 		addons.finishDeletedApplications();
 		assertThat(jdbcTemplate.queryForObject("select status from applications where id = ?", String.class, app))
 				.isEqualTo("DELETED");
+		JsonNode kept = get("/applications/" + app).get("finalSnapshots");
+		assertThat(kept).hasSize(1);
+		assertThat(kept.get(0).get("addon").asText()).isEqualTo(name("db"));
+		assertThat(kept.get(0).get("snapshot").asText()).isEqualTo(snapshot);
+		assertThat(kept.get(0).get("taken").asBoolean()).isTrue();
 		assertThat(auditActions(app)).contains("application.delete", "addon.delete", "addon.deleted",
 				"application.deleted");
 		assertThat(jdbcTemplate.queryForObject("""
@@ -258,6 +263,19 @@ class ApplicationsAndAddonsTests {
 				.isEqualTo(400);
 		assertThat(db).isNotNull();
 		assertThat(otherDb).isNotNull();
+	}
+
+	@Test
+	void addonNamesAreUniqueWithinAnApplicationOnly() throws Exception {
+		UUID shop = createApplication("names-shop");
+		UUID blog = createApplication("names-blog");
+		createAddon(shop, "db");
+		createAddon(blog, "db");
+
+		ResponseEntity<String> again = restTemplate.postForEntity(url("/applications/" + shop + "/addons"),
+				json("{\"name\":\"" + name("db") + "\"}"), String.class);
+		assertThat(again.getStatusCode().value()).isEqualTo(409);
+		assertThat(again.getBody()).contains("ADDON_NAME_EXISTS");
 	}
 
 	@Test

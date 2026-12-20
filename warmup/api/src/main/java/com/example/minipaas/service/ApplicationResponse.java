@@ -10,7 +10,9 @@ import java.util.UUID;
  * @param status     ACTIVE, DELETING or DELETED: what was asked of the application
  * @param state      READY, PROGRESSING, DEGRADED, EMPTY, DELETING or DELETED: what its components
  *                   add up to, for lists that show a single word
- * @param components services first, then add-ons, each in creation order
+ * @param components     services first, then add-ons, each in creation order
+ * @param finalSnapshots the snapshot kept for each database deleted from the application: where
+ *                       its data is once the database is gone
  */
 public record ApplicationResponse(
 		UUID id,
@@ -19,8 +21,17 @@ public record ApplicationResponse(
 		String state,
 		List<ConditionResponse> conditions,
 		List<ComponentResponse> components,
+		List<FinalSnapshotResponse> finalSnapshots,
 		Instant createdAt,
 		Instant updatedAt) {
+
+	/**
+	 * The final snapshot of a deleted database.
+	 *
+	 * @param taken false while the database is still being deleted, true once the snapshot exists
+	 */
+	public record FinalSnapshotResponse(String addon, String snapshot, boolean taken) {
+	}
 
 	/**
 	 * One component.

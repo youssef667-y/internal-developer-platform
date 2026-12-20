@@ -20,9 +20,11 @@ public interface AddonRepository extends JpaRepository<Addon, UUID> {
 
 	List<Addon> findByApplicationIdAndStatusNotOrderByCreatedAt(UUID applicationId, AddonStatus status);
 
+	/** The add-ons of the application whose deletion was requested, each with its final snapshot. */
+	List<Addon> findByApplicationIdAndFinalSnapshotNameNotNullOrderByCreatedAt(UUID applicationId);
+
 	Optional<Addon> findByApplicationIdAndNameAndStatusNot(UUID applicationId, String name, AddonStatus status);
 
-	boolean existsByTenantIdAndNameAndStatusNot(UUID tenantId, String name, AddonStatus status);
 
 	long countByTenantIdAndStatusNot(UUID tenantId, AddonStatus status);
 

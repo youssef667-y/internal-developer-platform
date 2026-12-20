@@ -291,12 +291,30 @@ Invoke-RestMethod `
   -Uri "http://localhost:8080/services/$($service.id)"
 ```
 
+### Applications and add-ons
+
+Phase 3: group services into an application and give them a managed PostgreSQL database. The full walkthrough, failure handling and deletion are in the [runbook](../docs/runbooks/applications-and-addons.md).
+
+```powershell
+$app = Invoke-RestMethod -Method Post -Uri "http://localhost:8080/applications" `
+  -ContentType "application/json" -Body (@{ name = "shop" } | ConvertTo-Json)
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/applications/$($app.id)/addons" `
+  -ContentType "application/json" -Body (@{ name = "db" } | ConvertTo-Json)
+$api = Invoke-RestMethod -Method Post -Uri "http://localhost:8080/services" -ContentType "application/json" -Body (@{
+  name = "shop-api"; image = "nginx:1.27"; cpu = 256; memory = 512; port = 80; healthCheckPath = "/"; replicas = 1
+  applicationId = $app.id; needs = @(@{ addon = "db"; env = "DATABASE_URL" })
+} | ConvertTo-Json)
+(Invoke-RestMethod "http://localhost:8080/applications/$($app.id)").conditions
+```
+
+The service waits for the database (`Progressing: WaitingForAddons`), then runs with `DATABASE_URL` from Secrets Manager. `needs` is part of the revision: a deploy can change it (`"needs": []` removes the database), and a rollback goes back to the old wiring, but is refused with `409 ADDON_DELETED` if that database is gone. Deleting needs the admin role and the name: `DELETE /addons/{id}?confirm=db` (refused with `409 ADDON_IN_USE` while a live service needs it) or `DELETE /applications/{id}?confirm=shop` (services first, then databases, each with a final snapshot).
+
 ## Module boundaries
 
 - `api`: REST controllers, DTOs, validation, and application services
 - `domain`: JPA entities and repository ports
 - `reconciler`: desired-state reconciliation
-- `provider`: the `ComputeProvider` abstraction, the in-memory `FakeComputeProvider`, and `EcsComputeProvider` (task definitions, ECS services, and ALB target groups and listener rules)
+- `provider`: the `ComputeProvider` abstraction, the in-memory `FakeComputeProvider`, and `EcsComputeProvider` (task definitions, ECS services, and ALB target groups and listener rules); the `DatabaseProvider` for add-ons, with `FakeDatabaseProvider` and `RdsDatabaseProvider` (RDS instances, their security groups and credentials)
 
 The API does not call AWS directly. It records desired state in PostgreSQL for the reconciler.
 

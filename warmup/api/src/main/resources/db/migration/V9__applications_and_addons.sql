@@ -57,8 +57,9 @@ CREATE TABLE addons (
     CONSTRAINT ck_addons_deleting_has_snapshot CHECK (status NOT IN ('DELETING', 'DELETED') OR final_snapshot_name IS NOT NULL)
 );
 
-CREATE UNIQUE INDEX uq_addons_tenant_name ON addons (tenant_id, name) WHERE status <> 'DELETED';
-CREATE INDEX idx_addons_application ON addons (application_id);
+-- Names are per application, as services refer to them ("needs": [{"addon": "db"}]): two
+-- applications can each have a "db". AWS names add part of the id, so they never collide.
+CREATE UNIQUE INDEX uq_addons_application_name ON addons (application_id, name) WHERE status <> 'DELETED';
 CREATE INDEX idx_addons_reconciliation ON addons (status, locked_until);
 
 -- The "needs" edges. A revision is the complete configuration a service runs with, so the

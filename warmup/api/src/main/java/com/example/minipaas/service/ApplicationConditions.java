@@ -19,7 +19,8 @@ final class ApplicationConditions {
 	private ApplicationConditions() {
 	}
 
-	static ApplicationResponse response(Application application, List<ApplicationResponse.ComponentResponse> components) {
+	static ApplicationResponse response(Application application, List<ApplicationResponse.ComponentResponse> components,
+			List<ApplicationResponse.FinalSnapshotResponse> finalSnapshots) {
 		List<ApplicationResponse.ComponentResponse> failing = components.stream()
 				.filter(component -> FAILING.equals(component.status()))
 				.toList();
@@ -62,7 +63,7 @@ final class ApplicationConditions {
 					degraded(failing));
 		}
 		return new ApplicationResponse(application.getId(), application.getName(), application.getStatus().name(),
-				state, conditions, components, application.getCreatedAt(), application.getUpdatedAt());
+				state, conditions, components, finalSnapshots, application.getCreatedAt(), application.getUpdatedAt());
 	}
 
 	private static ConditionResponse degraded(List<ApplicationResponse.ComponentResponse> failing) {
