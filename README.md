@@ -6,6 +6,10 @@ The core is a **Spring Boot control plane built around a reconciliation loop** (
 
 > **Status: Phase 2 complete (the CV stop point of the spec).** Teams sign in with Cognito, see only their own services, and deploy, configure, roll back, read logs and open per-service Grafana dashboards from a React UI. The control plane itself runs on ECS with RDS ([demonstrated](#phase-2-the-control-plane-on-aws)). Two parts are written and checked but not yet run: the CloudFront front door, because the sandbox account cannot create distributions until AWS Support verifies it, and the GitHub Actions workflows (CI, and CD behind an approval), because the repository is not on GitHub yet. It is a sandbox: one AWS account, no real users, no production traffic. Everything listed as demonstrated was run, and nothing more is claimed.
 
+![Demo: register a service, deploy, a broken deploy while the previous revision keeps serving, one-click rollback, a refused image, environment variables and a secret, the audit log, Grafana](docs/images/phase2-demo.gif)
+
+*This recording is a local run: the fake provider stands in for ECS, with `PROVIDER_FAKE_FAILING_IMAGE_TAG=broken`, and dev mode signs you in ([runbook](docs/runbooks/phase2-demo.md#a-locally)). The same flow on AWS, with Cognito sign-in, is described under [Phase 2: the control plane on AWS](#phase-2-the-control-plane-on-aws).*
+
 ## Contents
 
 - [Architecture](#architecture)

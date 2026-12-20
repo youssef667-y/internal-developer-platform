@@ -22,6 +22,8 @@ docker compose -f monitoring\docker-compose.yml up -d          # Prometheus :909
 
 # 2. The control plane (dev mode: you are the admin of tenant "dev"), creating dashboards in Grafana
 $env:GRAFANA_URL = "http://localhost:3000"; $env:GRAFANA_USERNAME = "admin"; $env:GRAFANA_PASSWORD = "admin"
+# Rollouts take two reconciler passes (about 20 s), and images tagged :broken crash like a bad release
+$env:PROVIDER_FAKE_ROLLOUT_OBSERVATIONS = "2"; $env:PROVIDER_FAKE_FAILING_IMAGE_TAG = "broken"
 cd warmup; .\gradlew.bat :api:bootRun
 
 # 3. The UI
@@ -33,6 +35,8 @@ In the UI:
 1. **Register**: *New service*, name `shop-api`, image `nginx:1.28`, 2 replicas. The status goes
    `PENDING`, then `DEPLOYING`, then `RUNNING`. The **Deployments** tab shows the timeline.
 2. **Deploy**: on *Overview*, deploy `nginx:1.29`. A second revision appears and becomes live.
+   **Broken deploy**: deploy `nginx:broken`. The rollout fails after about 20 seconds, the service
+   shows `Degraded=True`, and revision 2 stays live. *Quick actions → Roll back* returns to it.
 3. **Refused image**: deploy `someone/miner:latest`. The UI shows `IMAGE_NOT_ALLOWED`, and no
    revision is created.
 4. **Environment variables**: on *Environment*, add `FEATURE_FLAG=on` and save. This creates a
