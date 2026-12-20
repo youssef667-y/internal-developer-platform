@@ -11,6 +11,10 @@ import java.util.UUID;
  * ECS: rollouts that take time, a circuit breaker that rolls a failed rollout back to the last
  * completed task definition, services deleted behind the platform's back, and teardowns that
  * need several calls. By default every rollout and teardown completes at once.
+ *
+ * <p>For local demos, {@code provider.fake.rollout-observations} makes rollouts take time and
+ * {@code provider.fake.failing-image-tag} makes images with that tag fail like containers that
+ * crash at start.
  */
 public class FakeComputeProvider implements ComputeProvider {
 
@@ -20,18 +24,22 @@ public class FakeComputeProvider implements ComputeProvider {
 	private final Map<UUID, Integer> deletionCalls = new HashMap<>();
 	private final Map<ProviderOperation, Integer> failuresRemaining = new EnumMap<>(ProviderOperation.class);
 	private final Map<ProviderOperation, Runnable> interceptors = new EnumMap<>(ProviderOperation.class);
+	private final Map<TaskDefinitionRef, String> images = new HashMap<>();
 	private int rolloutObserves;
 	private String nextRolloutFailure;
+	private String failingImageTag;
 	private int deletionSteps;
 
 	@Override
 	public synchronized TaskDefinitionRef ensureTaskDefinition(ServiceSpec spec, Revision revision) {
 		runInterceptor(ProviderOperation.ENSURE_TASK_DEFINITION);
 		failIfConfigured(ProviderOperation.ENSURE_TASK_DEFINITION);
-		return taskDefinitions
+		TaskDefinitionRef taskDefinition = taskDefinitions
 				.computeIfAbsent(spec.serviceId(), serviceId -> new HashMap<>())
 				.computeIfAbsent(revision.getId().toString(), revisionId ->
 						new TaskDefinitionRef("mini-paas-" + spec.serviceId(), revisionId, spec.serviceId()));
+		images.put(taskDefinition, revision.getImage());
+		return taskDefinition;
 	}
 
 	@Override
@@ -70,13 +78,16 @@ public class FakeComputeProvider implements ComputeProvider {
 		service.rollouts++;
 		service.failed = null;
 		service.failureReason = null;
-		if (nextRolloutFailure != null) {
-			// Like the ECS circuit breaker with rollback: back to the last completed task definition.
+		String failure = nextRolloutFailure != null ? nextRolloutFailure : imageFailure(taskDefinition);
+		if (failure != null) {
+			// Like the ECS circuit breaker with rollback: back to the last completed task definition,
+			// which keeps serving while the rollout tries and fails.
 			service.failed = taskDefinition;
-			service.failureReason = nextRolloutFailure;
+			service.failureReason = failure;
 			nextRolloutFailure = null;
 			service.current = service.lastCompleted != null ? service.lastCompleted : taskDefinition;
 			service.observesUntilComplete = 0;
+			service.observesUntilFailed = rolloutObserves;
 			return;
 		}
 		service.current = taskDefinition;
@@ -92,6 +103,12 @@ public class FakeComputeProvider implements ComputeProvider {
 			return ObservedState.absent(spec.serviceId());
 		}
 		if (expected.equals(service.failed)) {
+			if (service.observesUntilFailed > 0) {
+				service.observesUntilFailed--;
+				int serving = service.failed.equals(service.current) ? 0 : service.replicas;
+				return new ObservedState(spec.serviceId(), ObservedState.Rollout.IN_PROGRESS, "rollout in progress",
+						service.replicas, serving, service.current);
+			}
 			return new ObservedState(spec.serviceId(), ObservedState.Rollout.FAILED, service.failureReason,
 					service.replicas, service.failed.equals(service.current) ? 0 : service.replicas, service.current);
 		}
@@ -121,6 +138,7 @@ public class FakeComputeProvider implements ComputeProvider {
 		}
 		deletionCalls.remove(spec.serviceId());
 		taskDefinitions.remove(spec.serviceId());
+		images.keySet().removeIf(taskDefinition -> taskDefinition.serviceId().equals(spec.serviceId()));
 		routings.remove(spec.serviceId());
 		return true;
 	}
@@ -131,6 +149,15 @@ public class FakeComputeProvider implements ComputeProvider {
 	 */
 	public synchronized void setRolloutObserves(int observes) {
 		this.rolloutObserves = observes;
+	}
+
+	/**
+	 * Makes every rollout of an image with this tag fail, as if its containers crashed at start;
+	 * {@code null} turns it off. With {@link #setRolloutObserves(int)} the failure, like the circuit
+	 * breaker's, comes only after the rollout has been tried for a while.
+	 */
+	public synchronized void setFailingImageTag(String tag) {
+		this.failingImageTag = tag == null || tag.isBlank() ? null : tag;
 	}
 
 	/**
@@ -225,8 +252,18 @@ public class FakeComputeProvider implements ComputeProvider {
 		interceptors.clear();
 		rolloutObserves = 0;
 		nextRolloutFailure = null;
+		failingImageTag = null;
 		deletionSteps = 0;
 		deletionCalls.clear();
+	}
+
+	private String imageFailure(TaskDefinitionRef taskDefinition) {
+		String image = images.get(taskDefinition);
+		if (failingImageTag == null || image == null || !image.endsWith(":" + failingImageTag)) {
+			return null;
+		}
+		return "deployment failed: tasks failed to start (the fake provider crashes images tagged :"
+				+ failingImageTag + ")";
 	}
 
 	private void runInterceptor(ProviderOperation operation) {
@@ -256,6 +293,7 @@ public class FakeComputeProvider implements ComputeProvider {
 		private String failureReason;
 		private int replicas;
 		private int observesUntilComplete;
+		private int observesUntilFailed;
 		private int rollouts;
 	}
 }

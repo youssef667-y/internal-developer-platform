@@ -93,6 +93,49 @@ class FakeComputeProviderTest {
 	}
 
 	@Test
+	void imagesWithTheFailingTagFailWhileTheLastCompletedRevisionKeepsServing() {
+		provider.setFailingImageTag("broken");
+		RoutingRef routing = provider.ensureRouting(spec);
+		TaskDefinitionRef good = provider.ensureTaskDefinition(spec, revision);
+		provider.ensureService(spec, good, routing, 2);
+		assertThat(provider.observe(spec, good).rollout()).isEqualTo(Rollout.COMPLETED);
+
+		Revision broken = new Revision(service, 2, "nginx:broken", 256, 512, 8080, "/", Map.of());
+		TaskDefinitionRef brokenTaskDefinition = provider.ensureTaskDefinition(spec, broken);
+		provider.ensureService(spec, brokenTaskDefinition, routing, 2);
+
+		ObservedState observed = provider.observe(spec, brokenTaskDefinition);
+		assertThat(observed.rollout()).isEqualTo(Rollout.FAILED);
+		assertThat(observed.message()).contains("tasks failed to start");
+		assertThat(observed.runningReplicas()).isEqualTo(2);
+		assertThat(provider.runningRevision(service.getId())).isEqualTo(revision.getId().toString());
+	}
+
+	@Test
+	void aFailingImageFailsOnlyAfterTheConfiguredObservations() {
+		provider.setFailingImageTag("broken");
+		provider.setRolloutObserves(2);
+		Revision broken = new Revision(service, 1, "registry.example.com/app:broken", 256, 512, 8080, "/",
+				Map.of());
+		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, broken);
+		provider.ensureService(spec, taskDefinition, provider.ensureRouting(spec), 1);
+
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.IN_PROGRESS);
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.IN_PROGRESS);
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.FAILED);
+	}
+
+	@Test
+	void otherTagsOfTheSameImageAreNotAffected() {
+		provider.setFailingImageTag("broken");
+		Revision tagged = new Revision(service, 1, "nginx:broken-but-not-quite", 256, 512, 8080, "/", Map.of());
+		TaskDefinitionRef taskDefinition = provider.ensureTaskDefinition(spec, tagged);
+		provider.ensureService(spec, taskDefinition, provider.ensureRouting(spec), 1);
+
+		assertThat(provider.observe(spec, taskDefinition).rollout()).isEqualTo(Rollout.COMPLETED);
+	}
+
+	@Test
 	void findsTaskDefinitionsOfEarlierRevisions() {
 		TaskDefinitionRef first = provider.ensureTaskDefinition(spec, revision);
 		provider.ensureTaskDefinition(spec, new Revision(service, 2, "nginx:1.28", 256, 512, 8080, "/", Map.of()));

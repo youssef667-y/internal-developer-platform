@@ -39,8 +39,13 @@ public class ProviderConfiguration {
 
 	@Bean
 	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
-	ComputeProvider fakeComputeProvider() {
-		return new FakeComputeProvider();
+	ComputeProvider fakeComputeProvider(
+			@Value("${provider.fake.rollout-observations:0}") int rolloutObservations,
+			@Value("${provider.fake.failing-image-tag:}") String failingImageTag) {
+		FakeComputeProvider provider = new FakeComputeProvider();
+		provider.setRolloutObserves(rolloutObservations);
+		provider.setFailingImageTag(failingImageTag);
+		return provider;
 	}
 
 	@Bean
