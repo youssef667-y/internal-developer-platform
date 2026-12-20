@@ -15,6 +15,8 @@ public interface ServiceRepository extends JpaRepository<Service, UUID> {
 	boolean existsByTenantIdAndName(UUID tenantId, String name);
 	Page<Service> findByTenantId(UUID tenantId, Pageable pageable);
 
+	List<Service> findByApplicationIdAndStatusNotOrderByCreatedAt(UUID applicationId, ServiceStatus status);
+
 	/**
 	 * Services whose desired state changed since the last successful reconcile, or whose rollout
 	 * is under way, and that are neither leased nor backing off.

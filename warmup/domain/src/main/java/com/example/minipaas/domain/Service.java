@@ -92,6 +92,12 @@ public class Service {
 		this.updatedAt = this.createdAt;
 	}
 
+	/** A service that is a component of an application (ADR 0021). */
+	public Service(UUID tenantId, UUID applicationId, String name, int replicas) {
+		this(tenantId, name, replicas);
+		this.applicationId = applicationId;
+	}
+
 	public void setDesiredRevision(UUID revisionId) {
 		this.desiredRevisionId = revisionId;
 		this.updatedAt = Instant.now();
@@ -221,6 +227,7 @@ public class Service {
 
 	public UUID getId() { return id; }
 	public UUID getTenantId() { return tenantId; }
+	public UUID getApplicationId() { return applicationId; }
 	public String getName() { return name; }
 	public String getType() { return type; }
 	public ServiceStatus getStatus() { return status; }

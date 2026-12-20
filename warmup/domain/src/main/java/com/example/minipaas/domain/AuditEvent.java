@@ -43,6 +43,12 @@ public class AuditEvent {
 	@Column(name = "service_id")
 	private UUID serviceId;
 
+	@Column(name = "application_id")
+	private UUID applicationId;
+
+	@Column(name = "addon_id")
+	private UUID addonId;
+
 	@JdbcTypeCode(SqlTypes.JSON)
 	@Column(nullable = false)
 	private Map<String, Object> details = new LinkedHashMap<>();
@@ -61,11 +67,22 @@ public class AuditEvent {
 		this.details = details == null ? new LinkedHashMap<>() : new LinkedHashMap<>(details);
 	}
 
+	/** An event about an application, or one of its add-ons when {@code addonId} is set. */
+	public static AuditEvent ofApplication(Instant occurredAt, UUID tenantId, String actor, String action,
+			UUID applicationId, UUID addonId, Map<String, ?> details) {
+		AuditEvent event = new AuditEvent(occurredAt, tenantId, actor, action, null, details);
+		event.applicationId = applicationId;
+		event.addonId = addonId;
+		return event;
+	}
+
 	public UUID getId() { return id; }
 	public Instant getOccurredAt() { return occurredAt; }
 	public UUID getTenantId() { return tenantId; }
 	public String getActor() { return actor; }
 	public String getAction() { return action; }
 	public UUID getServiceId() { return serviceId; }
+	public UUID getApplicationId() { return applicationId; }
+	public UUID getAddonId() { return addonId; }
 	public Map<String, Object> getDetails() { return Collections.unmodifiableMap(details); }
 }
