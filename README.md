@@ -320,8 +320,10 @@ The full analysis, STRIDE by trust boundary, with the test that proves each miti
 | [0018](docs/adr/0018-cognito-auth-and-tenant-isolation.md) | Cognito, roles from groups, tenant isolation in one place |
 | [0019](docs/adr/0019-observability-and-tenant-dashboards.md) | Prometheus and Grafana, per-service dashboards, tenant folders |
 | [0020](docs/adr/0020-control-plane-on-aws-and-gated-cd.md) | Control plane on ECS with RDS, UI on CloudFront, gated CD |
+| [0021](docs/adr/0021-applications-and-the-postgres-add-on.md) | Applications, the Postgres add-on, one RDS instance per add-on |
+| [0022](docs/adr/0022-migrations-at-application-startup.md) | Schema migrations at application startup, and what a rollback cannot undo |
 
-Numbers 0007 and 0011–0013 are unused: the spec reserved them for monitoring, now covered by 0019, and for Phase 3 topics (database add-on tenancy, static sites, migrations).
+Numbers 0007 and 0011–0013 are unused: the spec reserved them for monitoring, now covered by 0019, and for Phase 3 topics, which got the next free numbers when they were decided (database tenancy in 0021, migrations in 0022).
 
 ## Limitations and what I would do differently at scale
 
