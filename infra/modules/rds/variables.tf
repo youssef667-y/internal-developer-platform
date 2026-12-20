@@ -46,3 +46,9 @@ variable "backup_retention_days" {
   description = "Automated backups kept, in days. Accounts on the AWS free plan allow at most 1."
   default     = 7
 }
+
+variable "log_retention_days" {
+  type        = number
+  default     = 7
+  description = "How long the database's exported PostgreSQL logs are kept."
+}

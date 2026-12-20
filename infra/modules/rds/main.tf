@@ -73,6 +73,9 @@ resource "aws_db_instance" "this" {
   username                    = var.username
   manage_master_user_password = true
 
+  # Exported logs go to the group below, which must exist first.
+  depends_on = [aws_cloudwatch_log_group.postgresql]
+
   db_subnet_group_name   = aws_db_subnet_group.this.name
   vpc_security_group_ids = [aws_security_group.db.id]
   parameter_group_name   = aws_db_parameter_group.this.name
@@ -97,4 +100,14 @@ resource "aws_db_instance" "this" {
   lifecycle {
     ignore_changes = [final_snapshot_identifier]
   }
+}
+
+# RDS creates this group itself the first time it exports logs, without a retention, and leaves it
+# behind on destroy. Created here, it expires its logs and goes with the environment.
+resource "aws_cloudwatch_log_group" "postgresql" {
+  #checkov:skip=CKV_AWS_158:Encrypted by CloudWatch Logs by default; a customer managed KMS key adds cost.
+  #checkov:skip=CKV_AWS_338:Short retention on purpose to keep cost down.
+  name              = "/aws/rds/instance/${var.name}/postgresql"
+  retention_in_days = var.log_retention_days
+  tags              = var.tags
 }
