@@ -21,6 +21,9 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import com.example.minipaas.provider.AddonBinding;
+import software.amazon.awssdk.services.ecs.model.AwsVpcConfiguration;
+import software.amazon.awssdk.services.ecs.model.NetworkConfiguration;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.services.ecs.EcsClient;
 import software.amazon.awssdk.services.ecs.model.AssignPublicIp;
@@ -253,6 +256,74 @@ class EcsComputeProviderTest {
 		assertThat(sent.deploymentConfiguration().deploymentCircuitBreaker().rollback()).isTrue();
 		assertThat(sent.propagateTags()).isEqualTo(PropagateTags.SERVICE);
 		assertThat(tags(sent.tags())).containsEntry("managed-by", "paas").containsEntry("service", spec.serviceId().toString());
+	}
+
+	@Test
+	void injectsAddonConnectionStringsUnpinnedNextToSecrets() {
+		com.example.minipaas.domain.Service service = new com.example.minipaas.domain.Service(TENANT_ID, "demo", 1);
+		String arn = "arn:aws:secretsmanager:eu-north-1:000000000000:secret:paas/t/s/API_KEY-AbCdEf";
+		Revision withSecret = new Revision(service, 2, "nginx:1.27", 256, 512, 8080, "/", Map.of(),
+				Map.of("API_KEY", new SecretReference(arn, "version-1", java.time.Instant.now())));
+		String addonSecret = "arn:aws:secretsmanager:eu-north-1:000000000000:secret:paas/t/addons/a-XyZ:url::";
+		when(ecs.describeTaskDefinition(any(DescribeTaskDefinitionRequest.class)))
+				.thenThrow(clientException("Unable to describe task definition."));
+		when(ecs.registerTaskDefinition(any(RegisterTaskDefinitionRequest.class))).thenReturn(registered(1));
+
+		provider.ensureTaskDefinition(new ServiceSpec(service.getId(), TENANT_ID, "demo", 8080, "/",
+				List.of(new AddonBinding("DATABASE_URL", addonSecret, "sg-db-clients"))), withSecret);
+
+		ArgumentCaptor<RegisterTaskDefinitionRequest> request = ArgumentCaptor.forClass(RegisterTaskDefinitionRequest.class);
+		verify(ecs).registerTaskDefinition(request.capture());
+		ContainerDefinition container = request.getValue().containerDefinitions().get(0);
+		assertThat(container.secrets()).extracting(secret -> secret.name() + "=" + secret.valueFrom())
+				.containsExactly("API_KEY=" + arn + ":::version-1", "DATABASE_URL=" + addonSecret);
+		assertThat(container.environment()).isEmpty();
+	}
+
+	@Test
+	void givesTheTasksTheClientSecurityGroupOfEachAddonTheyNeed() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(missingService());
+		ServiceSpec needsTwo = withAddons(spec, "sg-orders-clients", "sg-users-clients");
+
+		provider.ensureService(needsTwo, taskDefinition(1), RoutingRef.unrouted(spec.serviceId()), 1);
+
+		ArgumentCaptor<CreateServiceRequest> request = ArgumentCaptor.forClass(CreateServiceRequest.class);
+		verify(ecs).createService(request.capture());
+		assertThat(request.getValue().networkConfiguration().awsvpcConfiguration().securityGroups())
+				.containsExactly("sg-tasks", "sg-orders-clients", "sg-users-clients");
+	}
+
+	@Test
+	void changesTheSecurityGroupsInTheSameDeploymentAsTheTaskDefinition() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class)))
+				.thenReturn(existing(ecsService("ACTIVE", 1, 1, 1, DeploymentRolloutState.COMPLETED, spec.serviceId())));
+
+		provider.ensureService(withAddons(spec, "sg-db-clients"), taskDefinition(2),
+				RoutingRef.unrouted(spec.serviceId()), 1);
+
+		ArgumentCaptor<UpdateServiceRequest> request = ArgumentCaptor.forClass(UpdateServiceRequest.class);
+		verify(ecs).updateService(request.capture());
+		assertThat(request.getValue().taskDefinition()).isEqualTo(FAMILY + ":2");
+		assertThat(request.getValue().networkConfiguration().awsvpcConfiguration().securityGroups())
+				.containsExactly("sg-tasks", "sg-db-clients");
+	}
+
+	@Test
+	void leavesTheNetworkAloneWhenTheSecurityGroupsAlreadyMatch() {
+		when(ecs.describeServices(any(DescribeServicesRequest.class))).thenReturn(existing(ecsService(
+				"ACTIVE", 3, 1, 1, DeploymentRolloutState.COMPLETED, spec.serviceId(), List.of("sg-db-clients", "sg-tasks"))));
+
+		provider.ensureService(withAddons(spec, "sg-db-clients"), taskDefinition(3),
+				RoutingRef.unrouted(spec.serviceId()), 1);
+
+		verify(ecs, never()).updateService(any(UpdateServiceRequest.class));
+	}
+
+	private static ServiceSpec withAddons(ServiceSpec spec, String... clientSecurityGroups) {
+		List<AddonBinding> addons = java.util.stream.IntStream.range(0, clientSecurityGroups.length)
+				.mapToObj(i -> new AddonBinding("DB_" + i + "_URL", "secret-" + i, clientSecurityGroups[i]))
+				.toList();
+		return new ServiceSpec(spec.serviceId(), spec.tenantId(), spec.name(), spec.port(), spec.healthCheckPath(), addons);
 	}
 
 	@Test
@@ -573,12 +644,23 @@ class EcsComputeProviderTest {
 
 	private static Service ecsService(
 			String status, int ecsRevision, int desired, int running, DeploymentRolloutState rollout, UUID owner) {
+		return ecsService(status, ecsRevision, desired, running, rollout, owner, List.of("sg-tasks"));
+	}
+
+	private static Service ecsService(String status, int ecsRevision, int desired, int running,
+			DeploymentRolloutState rollout, UUID owner, List<String> securityGroups) {
 		Service.Builder builder = Service.builder()
 				.serviceName(FAMILY)
 				.status(status)
 				.taskDefinition(TASK_DEFINITION_ARN_PREFIX + ecsRevision)
 				.desiredCount(desired)
 				.runningCount(running)
+				.networkConfiguration(NetworkConfiguration.builder()
+						.awsvpcConfiguration(AwsVpcConfiguration.builder()
+								.subnets("subnet-a", "subnet-b")
+								.securityGroups(securityGroups)
+								.build())
+						.build())
 				.tags(ownerTags(owner));
 		if (rollout != null) {
 			builder.deployments(Deployment.builder()

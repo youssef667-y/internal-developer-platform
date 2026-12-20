@@ -3,6 +3,7 @@ package com.example.minipaas.provider;
 import com.example.minipaas.domain.Revision;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -71,6 +72,7 @@ public class FakeComputeProvider implements ComputeProvider {
 
 		FakeService service = services.computeIfAbsent(spec.serviceId(), serviceId -> new FakeService());
 		service.replicas = replicas;
+		service.addons = spec.addons();
 		if (taskDefinition.equals(service.current)) {
 			return;
 		}
@@ -223,6 +225,12 @@ public class FakeComputeProvider implements ComputeProvider {
 		return service == null ? null : service.current.revision();
 	}
 
+	/** The add-ons wired into the service by the last {@link #ensureService}. */
+	public synchronized List<AddonBinding> addonsOf(UUID serviceId) {
+		FakeService service = services.get(serviceId);
+		return service == null ? List.of() : service.addons;
+	}
+
 	public synchronized boolean hasRouting(UUID serviceId) {
 		return routings.containsKey(serviceId);
 	}
@@ -295,5 +303,6 @@ public class FakeComputeProvider implements ComputeProvider {
 		private int observesUntilComplete;
 		private int observesUntilFailed;
 		private int rollouts;
+		private List<AddonBinding> addons = List.of();
 	}
 }

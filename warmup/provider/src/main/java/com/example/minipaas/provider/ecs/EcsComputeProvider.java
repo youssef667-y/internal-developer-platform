@@ -178,12 +178,19 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 			boolean sameTaskDefinition = current.taskDefinition() != null
 					&& current.taskDefinition().endsWith("/" + taskDefinitionId);
 			boolean sameLoadBalancers = loadBalancerKeys(current.loadBalancers()).equals(loadBalancerKeys(loadBalancers));
-			if (!sameTaskDefinition || current.desiredCount() != replicas || !sameLoadBalancers) {
+			Set<String> currentGroups = currentSecurityGroups(current);
+			boolean sameSecurityGroups = currentGroups == null || currentGroups.equals(Set.copyOf(securityGroups(spec)));
+			if (!sameTaskDefinition || current.desiredCount() != replicas || !sameLoadBalancers || !sameSecurityGroups) {
 				UpdateServiceRequest.Builder update = UpdateServiceRequest.builder()
 						.cluster(settings.cluster())
 						.service(name)
 						.taskDefinition(taskDefinitionId)
 						.desiredCount(replicas);
+				if (!sameSecurityGroups) {
+					// Part of the same deployment as the task definition, so the circuit breaker
+					// rolls both back together.
+					update.networkConfiguration(networkConfiguration(spec));
+				}
 				if (!sameLoadBalancers) {
 					// Attaches (or moves) the target group on a running service.
 					update.loadBalancers(loadBalancers);
@@ -408,12 +415,17 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 				.toList();
 		// ECS fetches each secret when a task starts, using the execution role. Pinning the version
 		// keeps a revision's secrets fixed: later changes make a new revision instead.
-		List<Secret> secrets = new TreeMap<>(revision.getSecrets()).entrySet().stream()
+		List<Secret> secrets = new ArrayList<>(new TreeMap<>(revision.getSecrets()).entrySet().stream()
 				.map(entry -> Secret.builder()
 						.name(entry.getKey())
 						.valueFrom(secretValueFrom(entry.getValue()))
 						.build())
-				.toList();
+				.toList());
+		// Add-on connection strings (ADR 0021): not pinned, so that new tasks get rotated credentials.
+		spec.addons().forEach(addon -> secrets.add(Secret.builder()
+				.name(addon.envName())
+				.valueFrom(addon.connectionSecretRef())
+				.build()));
 		ContainerDefinition container = ContainerDefinition.builder()
 				.name(CONTAINER_NAME)
 				.image(revision.getImage())
@@ -472,13 +484,7 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 				.taskDefinition(taskDefinitionId)
 				.desiredCount(replicas)
 				.launchType(LaunchType.FARGATE)
-				.networkConfiguration(NetworkConfiguration.builder()
-						.awsvpcConfiguration(AwsVpcConfiguration.builder()
-								.subnets(settings.subnets())
-								.securityGroups(settings.securityGroups())
-								.assignPublicIp(settings.assignPublicIp() ? AssignPublicIp.ENABLED : AssignPublicIp.DISABLED)
-								.build())
-						.build())
+				.networkConfiguration(networkConfiguration(spec))
 				.deploymentConfiguration(DeploymentConfiguration.builder()
 						// The circuit breaker stops a failing rollout and rolls back to the last
 						// working task definition, so the previous revision keeps serving.
@@ -494,6 +500,38 @@ public class EcsComputeProvider implements ComputeProvider, AutoCloseable {
 			request.healthCheckGracePeriodSeconds(HEALTH_CHECK_GRACE_PERIOD_SECONDS);
 		}
 		return request.build();
+	}
+
+	private NetworkConfiguration networkConfiguration(ServiceSpec spec) {
+		return NetworkConfiguration.builder()
+				.awsvpcConfiguration(AwsVpcConfiguration.builder()
+						.subnets(settings.subnets())
+						.securityGroups(securityGroups(spec))
+						.assignPublicIp(settings.assignPublicIp() ? AssignPublicIp.ENABLED : AssignPublicIp.DISABLED)
+						.build())
+				.build();
+	}
+
+	/**
+	 * The platform's task security groups, plus the "clients" group of each add-on the revision
+	 * needs: only tasks carrying it can reach that database (ADR 0021).
+	 */
+	List<String> securityGroups(ServiceSpec spec) {
+		List<String> groups = new ArrayList<>(settings.securityGroups());
+		spec.addons().stream()
+				.map(addon -> addon.clientSecurityGroupRef())
+				.filter(group -> !groups.contains(group))
+				.sorted()
+				.forEach(groups::add);
+		return groups;
+	}
+
+	/** The service's security groups, or null if ECS did not report a network configuration. */
+	private static Set<String> currentSecurityGroups(Service service) {
+		if (service.networkConfiguration() == null || service.networkConfiguration().awsvpcConfiguration() == null) {
+			return null;
+		}
+		return Set.copyOf(service.networkConfiguration().awsvpcConfiguration().securityGroups());
 	}
 
 	private static List<Tag> ownerTags(ServiceSpec spec) {
