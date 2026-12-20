@@ -1,6 +1,6 @@
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from 'react'
 import { ApiError } from '../api'
-import type { DeploymentKind, DeploymentStatus, ServiceStatus } from '../types'
+import type { AddonStatus, ApplicationState, Condition, DeploymentKind, DeploymentStatus, ServiceStatus } from '../types'
 
 type Tone = 'green' | 'blue' | 'amber' | 'red' | 'slate' | 'violet'
 
@@ -38,6 +38,58 @@ export function ServiceStatusBadge({ status }: { status: ServiceStatus }) {
     <Badge tone={SERVICE_TONES[status]} pulse={status === 'DEPLOYING' || status === 'DELETING'}>
       {status.toLowerCase()}
     </Badge>
+  )
+}
+
+const APPLICATION_TONES: Record<ApplicationState, Tone> = {
+  READY: 'green',
+  PROGRESSING: 'blue',
+  DEGRADED: 'amber',
+  EMPTY: 'slate',
+  DELETING: 'slate',
+  DELETED: 'slate',
+}
+
+export function ApplicationStateBadge({ state }: { state: ApplicationState }) {
+  return (
+    <Badge tone={APPLICATION_TONES[state]} pulse={state === 'PROGRESSING' || state === 'DELETING'}>
+      {state.toLowerCase()}
+    </Badge>
+  )
+}
+
+const ADDON_TONES: Record<AddonStatus, Tone> = {
+  CREATING: 'blue',
+  AVAILABLE: 'green',
+  DEGRADED: 'amber',
+  DELETING: 'slate',
+  DELETED: 'slate',
+}
+
+export function AddonStatusBadge({ status }: { status: AddonStatus }) {
+  return (
+    <Badge tone={ADDON_TONES[status]} pulse={status === 'CREATING' || status === 'DELETING'}>
+      {status.toLowerCase()}
+    </Badge>
+  )
+}
+
+/** Ready, Progressing and Degraded, as the control plane derives them. */
+export function ConditionList({ conditions }: { conditions: Condition[] }) {
+  return (
+    <div className="space-y-2">
+      {conditions.map((condition) => (
+        <div key={condition.type} className="flex items-start gap-3 text-sm">
+          <Badge tone={condition.status === 'True' ? (condition.type === 'Degraded' ? 'amber' : 'green') : 'slate'}>
+            {condition.type}: {condition.status}
+          </Badge>
+          <span className="text-slate-600">
+            {condition.reason && <span className="font-mono text-xs text-slate-500">{condition.reason} </span>}
+            {condition.message}
+          </span>
+        </div>
+      ))}
+    </div>
   )
 }
 

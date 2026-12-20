@@ -5,7 +5,7 @@ import { links } from '../router'
 import type { DeployInput, Revision, Service } from '../types'
 import { isSettling, useRefreshService, useRevisions } from './hooks'
 import { Timeline } from './Timeline'
-import { Badge, Button, Card, cpuLabel, ErrorNote, FARGATE_SIZES, Field, Input, memoryLabel, Select } from './ui'
+import { Badge, Button, Card, ConditionList, cpuLabel, ErrorNote, FARGATE_SIZES, Field, Input, memoryLabel, Select } from './ui'
 
 export function Overview({ service }: { service: Service }) {
   const revisions = useRevisions(service.id)
@@ -52,18 +52,8 @@ function Summary({ service, desired }: { service: Service; desired: Revision | u
           {desired.image} · {cpuLabel(desired.cpu)} · {memoryLabel(desired.memory)} · port {desired.port} · health {desired.healthCheckPath}
         </p>
       )}
-      <div className="mt-4 space-y-2">
-        {service.conditions.map((condition) => (
-          <div key={condition.type} className="flex items-start gap-3 text-sm">
-            <Badge tone={condition.status === 'True' ? (condition.type === 'Degraded' ? 'amber' : 'green') : 'slate'}>
-              {condition.type}: {condition.status}
-            </Badge>
-            <span className="text-slate-600">
-              {condition.reason && <span className="font-mono text-xs text-slate-500">{condition.reason} </span>}
-              {condition.message}
-            </span>
-          </div>
-        ))}
+      <div className="mt-4">
+        <ConditionList conditions={service.conditions} />
       </div>
     </Card>
   )
@@ -179,7 +169,10 @@ function DeployForm({ service, desired }: { service: Service; desired: Revision 
       <Card title="Quick actions">
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-3">
-            <p className="text-xs text-slate-500">Roll back to the revision of the last successful deployment before this one.</p>
+            <p className="text-xs text-slate-500">
+              Roll back to the previous image and configuration: the revision of the last successful deployment before
+              this one. Data is not rolled back, so database migrations stay applied.
+            </p>
             <Button disabled={disabled || rollback.isPending} onClick={() => rollback.mutate()}>
               Roll back
             </Button>

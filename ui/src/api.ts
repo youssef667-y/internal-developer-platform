@@ -1,6 +1,8 @@
 import { accessToken, forgetTokens } from './auth'
 import type { AppConfig } from './config'
 import type {
+  Addon,
+  Application,
   AuditEvent,
   CreateServiceInput,
   DeployInput,
@@ -43,6 +45,13 @@ export interface Api {
   logs(id: string, query: { start: string; end: string; filter?: string; nextToken?: string }): Promise<Logs>
   dashboardsAccess(): Promise<{ team: string }>
   audit(id: string): Promise<Page<AuditEvent>>
+  applications(): Promise<Page<Application>>
+  application(id: string): Promise<Application>
+  createApplication(name: string): Promise<Application>
+  deleteApplication(id: string, confirm: string): Promise<Application>
+  createAddon(applicationId: string, name: string): Promise<Addon>
+  addon(id: string): Promise<Addon>
+  deleteAddon(id: string, confirm: string): Promise<Addon>
 }
 
 export function createApi(config: AppConfig, onSignedOut: () => void): Api {
@@ -83,6 +92,7 @@ export function createApi(config: AppConfig, onSignedOut: () => void): Api {
   }
 
   const services = (id: string) => `/services/${encodeURIComponent(id)}`
+  const applications = (id: string) => `/applications/${encodeURIComponent(id)}`
   return {
     me: () => request('GET', '/me'),
     services: () => request('GET', '/services?size=100&sort=name'),
@@ -107,5 +117,15 @@ export function createApi(config: AppConfig, onSignedOut: () => void): Api {
       return request('GET', `${services(id)}/logs?${params.toString()}`)
     },
     dashboardsAccess: () => request('POST', '/me/dashboards-access'),
+    applications: () => request('GET', '/applications?size=100&sort=name'),
+    application: (id) => request('GET', applications(id)),
+    createApplication: (name) => request('POST', '/applications', { name }),
+    deleteApplication: (id, confirm) =>
+      request('DELETE', `${applications(id)}?confirm=${encodeURIComponent(confirm)}`),
+    createAddon: (applicationId, name) =>
+      request('POST', `${applications(applicationId)}/addons`, { name, type: 'postgres', plan: 'small' }),
+    addon: (id) => request('GET', `/addons/${encodeURIComponent(id)}`),
+    deleteAddon: (id, confirm) =>
+      request('DELETE', `/addons/${encodeURIComponent(id)}?confirm=${encodeURIComponent(confirm)}`),
   }
 }

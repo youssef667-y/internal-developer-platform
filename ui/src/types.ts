@@ -23,6 +23,8 @@ export interface Condition {
 export interface Service {
   id: string
   tenantId: string
+  /** The application the service belongs to, if any (Phase 3). */
+  applicationId: string | null
   name: string
   type: string
   status: ServiceStatus
@@ -66,6 +68,8 @@ export interface Revision {
   healthCheckPath: string
   env: Record<string, string>
   secrets: string[]
+  /** The add-ons whose connection string this revision receives, by environment variable. */
+  needs: NeedView[]
   desired: boolean
   live: boolean
   createdAt: string
@@ -78,6 +82,8 @@ export interface AuditEvent {
   actor: string
   action: string
   serviceId: string | null
+  applicationId?: string | null
+  addonId?: string | null
   details: Record<string, unknown>
 }
 
@@ -121,6 +127,68 @@ export interface CreateServiceInput {
   healthCheckPath: string
   replicas: number
   env?: Record<string, string>
+  applicationId?: string
+  needs?: AddonNeed[]
+}
+
+/** A service's need for an add-on: its connection string arrives in env (default DATABASE_URL). */
+export interface AddonNeed {
+  addon: string
+  env?: string
+}
+
+export interface NeedView {
+  /** The add-on's name; null once it has been deleted. */
+  addon: string | null
+  env: string
+  addonId: string
+  status: AddonStatus
+}
+
+export type AddonStatus = 'CREATING' | 'AVAILABLE' | 'DEGRADED' | 'DELETING' | 'DELETED'
+
+export interface Addon {
+  id: string
+  applicationId: string
+  name: string
+  type: 'postgres'
+  plan: string
+  status: AddonStatus
+  /** host:port, once the database exists. Credentials never leave Secrets Manager. */
+  endpoint: string | null
+  /** Set when deletion is requested: the snapshot kept after the database is gone. */
+  finalSnapshot: string | null
+  message: string | null
+  neededBy: string[]
+  createdAt: string
+  updatedAt: string
+}
+
+export type ApplicationState = 'READY' | 'PROGRESSING' | 'DEGRADED' | 'EMPTY' | 'DELETING' | 'DELETED'
+
+export interface Component {
+  kind: 'service' | 'addon'
+  id: string
+  name: string
+  type: string
+  status: string
+  ready: boolean
+  message: string | null
+  url: string | null
+  needs: NeedView[] | null
+}
+
+export interface Application {
+  id: string
+  name: string
+  status: 'ACTIVE' | 'DELETING' | 'DELETED'
+  state: ApplicationState
+  conditions: Condition[]
+  components: Component[]
+  /** Where the data of each deleted database is: kept after the database is gone. */
+  finalSnapshots: { addon: string; snapshot: string; taken: boolean }[]
+  createdAt: string
+  updatedAt: string
 }
 
 export type DeployInput = Partial<Omit<CreateServiceInput, 'name'>> & { revisionId?: string }

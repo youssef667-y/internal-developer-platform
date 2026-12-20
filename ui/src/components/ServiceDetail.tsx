@@ -50,8 +50,11 @@ export function ServiceDetail({ id, tab }: { id: string; tab: Tab }) {
   return (
     <div className="space-y-6">
       <div>
-        <a href={links.services()} className="text-sm text-slate-500 hover:text-slate-900">
-          ← Services
+        <a
+          href={data.applicationId ? links.application(data.applicationId) : links.services()}
+          className="text-sm text-slate-500 hover:text-slate-900"
+        >
+          ← {data.applicationId ? 'Application' : 'Services'}
         </a>
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight">{data.name}</h1>

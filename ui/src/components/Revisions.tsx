@@ -19,8 +19,9 @@ export function Revisions({ service }: { service: Service }) {
   return (
     <Card title="Revisions">
       <p className="mb-4 text-sm text-slate-500">
-        A revision is an immutable snapshot of image, size, environment variables and secret versions. Rolling back
-        deploys an older one again, including the secret values it had.
+        A revision is an immutable snapshot of image, size, environment variables, secret versions and the add-ons it
+        needs. Rolling back deploys the previous image and configuration again, including the secret values it had.
+        Data is not rolled back: database migrations a newer version ran stay applied.
       </p>
       <ErrorNote error={rollback.error} />
       {revisions.isPending ? (
@@ -96,7 +97,9 @@ function RevisionRow({
         </td>
         <td>
           <button type="button" className="text-xs text-indigo-700 hover:underline" onClick={onToggle}>
-            {envCount} vars, {revision.secrets.length} secrets {open ? '▴' : '▾'}
+            {envCount} vars, {revision.secrets.length} secrets
+            {revision.needs.length > 0 && `, ${revision.needs.length} add-on${revision.needs.length === 1 ? '' : 's'}`}{' '}
+            {open ? '▴' : '▾'}
           </button>
         </td>
         <td className="text-xs text-slate-500">
@@ -119,6 +122,14 @@ function RevisionRow({
               {revision.secrets.map((name) => (
                 <span key={name}>
                   {name}=<span className="text-slate-400">•••••• (secret)</span>
+                </span>
+              ))}
+              {revision.needs.map((need) => (
+                <span key={need.env}>
+                  {need.env}=
+                  <span className="text-slate-400">
+                    connection string of {need.addon ?? 'a deleted add-on'} ({need.status.toLowerCase()})
+                  </span>
                 </span>
               ))}
             </div>

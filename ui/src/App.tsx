@@ -2,6 +2,8 @@ import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState, type ReactNode } from 'react'
 import { ApiError, createApi } from './api'
 import { displayEmail, signIn, signOut } from './auth'
+import { ApplicationDetail } from './components/ApplicationDetail'
+import { ApplicationList } from './components/ApplicationList'
 import { CreateService } from './components/CreateService'
 import { ServiceDetail } from './components/ServiceDetail'
 import { ServiceList } from './components/ServiceList'
@@ -65,10 +67,20 @@ export function App({ config, signInError }: { config: AppConfig; signInError: s
       <div className="min-h-screen">
         <header className="border-b border-slate-200 bg-white">
           <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-6 py-3">
-            <a href={links.services()} className="flex items-center gap-2 font-semibold text-slate-900">
-              <span className="size-5 rounded bg-indigo-600" />
-              Mini-PaaS
-            </a>
+            <div className="flex items-center gap-6">
+              <a href={links.services()} className="flex items-center gap-2 font-semibold text-slate-900">
+                <span className="size-5 rounded bg-indigo-600" />
+                Mini-PaaS
+              </a>
+              <nav className="flex gap-1 text-sm">
+                <NavLink href={links.applications()} active={route.page === 'applications' || route.page === 'application'}>
+                  Applications
+                </NavLink>
+                <NavLink href={links.services()} active={route.page === 'services' || route.page === 'service'}>
+                  Services
+                </NavLink>
+              </nav>
+            </div>
             <div className="flex items-center gap-3 text-sm">
               {user.authMode === 'dev' && (
                 <Badge tone="amber">dev mode: no sign-in</Badge>
@@ -96,7 +108,11 @@ export function App({ config, signInError }: { config: AppConfig; signInError: s
               }
             />
           ) : route.page === 'new' ? (
-            <CreateService />
+            <CreateService key={route.applicationId ?? 'none'} applicationId={route.applicationId} />
+          ) : route.page === 'applications' ? (
+            <ApplicationList />
+          ) : route.page === 'application' ? (
+            <ApplicationDetail id={route.id} />
           ) : route.page === 'service' ? (
             <ServiceDetail id={route.id} tab={route.tab} />
           ) : (
@@ -105,6 +121,17 @@ export function App({ config, signInError }: { config: AppConfig; signInError: s
         </main>
       </div>
     </AppContextValue.Provider>
+  )
+}
+
+function NavLink({ href, active, children }: { href: string; active: boolean; children: ReactNode }) {
+  return (
+    <a
+      href={href}
+      className={`rounded-md px-2.5 py-1 font-medium ${active ? 'bg-slate-100 text-slate-900' : 'text-slate-500 hover:text-slate-900'}`}
+    >
+      {children}
+    </a>
   )
 }
 

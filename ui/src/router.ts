@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react'
 
-/** Hash routes, so the static host needs no rewrite rules: #/services, #/services/{id}/{tab}. */
+/**
+ * Hash routes, so the static host needs no rewrite rules: #/services, #/services/{id}/{tab},
+ * #/applications, #/applications/{id}, #/applications/{id}/new-service.
+ */
 export const TABS = [
   'overview',
   'deployments',
@@ -13,10 +16,24 @@ export const TABS = [
 ] as const
 export type Tab = (typeof TABS)[number]
 
-export type Route = { page: 'services' } | { page: 'new' } | { page: 'service'; id: string; tab: Tab }
+export type Route =
+  | { page: 'services' }
+  | { page: 'new'; applicationId?: string }
+  | { page: 'service'; id: string; tab: Tab }
+  | { page: 'applications' }
+  | { page: 'application'; id: string }
 
 function parse(hash: string): Route {
   const [section, id, tab] = hash.replace(/^#\/?/, '').split('/')
+  if (section === 'applications' && id && tab === 'new-service') {
+    return { page: 'new', applicationId: decodeURIComponent(id) }
+  }
+  if (section === 'applications' && id) {
+    return { page: 'application', id: decodeURIComponent(id) }
+  }
+  if (section === 'applications') {
+    return { page: 'applications' }
+  }
   if (section === 'services' && id === 'new') {
     return { page: 'new' }
   }
@@ -41,6 +58,9 @@ export const links = {
   services: () => '#/services',
   newService: () => '#/services/new',
   service: (id: string, tab: Tab = 'overview') => `#/services/${encodeURIComponent(id)}/${tab}`,
+  applications: () => '#/applications',
+  application: (id: string) => `#/applications/${encodeURIComponent(id)}`,
+  newApplicationService: (id: string) => `#/applications/${encodeURIComponent(id)}/new-service`,
 }
 
 export function navigate(to: string): void {
