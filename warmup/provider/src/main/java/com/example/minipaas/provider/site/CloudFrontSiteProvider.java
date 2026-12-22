@@ -215,6 +215,11 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 	 * The comment starts with this marker; it is how a site's distribution is found when its id was
 	 * not recorded, for example after a crash between creating it and recording it.
 	 */
+	/** An origin's current settings to change, or explicit defaults for a new one. */
+	private static Origin.Builder startFrom(Origin current) {
+		return current == null ? Origin.builder().connectionAttempts(3).connectionTimeout(10) : current.toBuilder();
+	}
+
 	static String marker(UUID siteId) {
 		return "paas-site:" + siteId;
 	}
@@ -235,11 +240,16 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 
 	/**
 	 * The parts of a configuration the platform decides, written over {@code base}: everything else
-	 * (the caller reference, the certificate, AWS defaults) is kept as it is.
+	 * (the caller reference, the certificate, the defaults CloudFront filled in) is kept as it is.
+	 * Origins and behaviours start from their current versions for the same reason: CloudFront
+	 * fills in defaults on creation (timeouts, connection attempts) that it then requires on every
+	 * update.
 	 */
 	DistributionConfig applyTo(DistributionConfig base, SiteSpec spec) {
+		Map<String, Origin> currentOrigins = base.origins() == null || base.origins().items() == null ? Map.of()
+				: base.origins().items().stream().collect(Collectors.toMap(Origin::id, origin -> origin, (a, b) -> a));
 		List<Origin> origins = new ArrayList<>();
-		origins.add(Origin.builder()
+		origins.add(startFrom(currentOrigins.get(SITE_ORIGIN))
 				.id(SITE_ORIGIN)
 				.domainName(settings.bucketDomainName())
 				.originPath("/sites/" + spec.siteId() + "/" + spec.revisionId())
@@ -249,11 +259,15 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 				.build());
 		List<CacheBehavior> behaviors = new ArrayList<>();
 		if (spec.apiHost() != null) {
-			origins.add(Origin.builder()
+			Origin currentApi = currentOrigins.get(API_ORIGIN);
+			origins.add(startFrom(currentApi)
 					.id(API_ORIGIN)
 					.domainName(settings.albDnsName())
 					.originPath("")
-					.customOriginConfig(CustomOriginConfig.builder()
+					.customOriginConfig((currentApi == null || currentApi.customOriginConfig() == null
+							? CustomOriginConfig.builder() : currentApi.customOriginConfig().toBuilder())
+							.originReadTimeout(30)
+							.originKeepaliveTimeout(5)
 							.httpPort(80)
 							.httpsPort(443)
 							// The ALB has no certificate without a custom domain, as for the platform's UI.
@@ -268,7 +282,12 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 									.build())
 							.build())
 					.build());
-			behaviors.add(CacheBehavior.builder()
+			CacheBehavior currentBehavior = base.cacheBehaviors() == null || base.cacheBehaviors().items() == null ? null
+					: base.cacheBehaviors().items().stream()
+							.filter(behavior -> API_PATH.equals(behavior.pathPattern()))
+							.findFirst()
+							.orElse(null);
+			behaviors.add((currentBehavior == null ? CacheBehavior.builder() : currentBehavior.toBuilder())
 					.pathPattern(API_PATH)
 					.targetOriginId(API_ORIGIN)
 					.viewerProtocolPolicy(ViewerProtocolPolicy.HTTPS_ONLY)
@@ -286,7 +305,8 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 				.enabled(true)
 				.defaultRootObject("index.html")
 				.origins(Origins.builder().quantity(origins.size()).items(origins).build())
-				.defaultCacheBehavior(DefaultCacheBehavior.builder()
+				.defaultCacheBehavior((base.defaultCacheBehavior() == null
+						? DefaultCacheBehavior.builder() : base.defaultCacheBehavior().toBuilder())
 						.targetOriginId(SITE_ORIGIN)
 						.viewerProtocolPolicy(ViewerProtocolPolicy.REDIRECT_TO_HTTPS)
 						.allowedMethods(methods(List.of(Method.GET, Method.HEAD)))

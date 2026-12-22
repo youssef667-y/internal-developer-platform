@@ -129,7 +129,7 @@ class CloudFrontSiteProviderTest {
 		});
 		when(cloudFront.createDistributionWithTags(any(CreateDistributionWithTagsRequest.class))).thenAnswer(invocation -> {
 			CreateDistributionWithTagsRequest request = invocation.getArgument(0);
-			config = request.distributionConfigWithTags().distributionConfig();
+			config = withCloudFrontDefaults(request.distributionConfigWithTags().distributionConfig());
 			tags = request.distributionConfigWithTags().tags().items();
 			status = "InProgress";
 			etag = 1;
@@ -142,7 +142,8 @@ class CloudFrontSiteProviderTest {
 		when(cloudFront.updateDistribution(any(UpdateDistributionRequest.class))).thenAnswer(invocation -> {
 			UpdateDistributionRequest request = invocation.getArgument(0);
 			assertThat(request.ifMatch()).isEqualTo("E" + etag);
-			config = request.distributionConfig();
+			rejectMissingDefaults(request.distributionConfig());
+			config = withCloudFrontDefaults(request.distributionConfig());
 			status = "InProgress";
 			etag++;
 			return UpdateDistributionResponse.builder().distribution(distribution()).build();
@@ -246,6 +247,25 @@ class CloudFrontSiteProviderTest {
 	}
 
 	@Test
+	void anApiAddedLaterKeepsWhatCloudFrontFilledIn() {
+		deployed(REV1, 1, null);
+
+		SiteState adding = provider.ensureSite(spec(REV1, 1, "notes-1234abcd.paas.internal"));
+
+		assertThat(adding.message()).isEqualTo("switching to the new build");
+		assertThat(origin("site").connectionAttempts()).as("kept from creation").isEqualTo(3);
+		assertThat(origin("api").customOriginConfig().originReadTimeout()).isEqualTo(30);
+		assertThat(origin("api").customOriginConfig().originKeepaliveTimeout()).isEqualTo(5);
+		assertThat(config.defaultCacheBehavior().smoothStreaming()).as("kept from creation").isFalse();
+		assertThat(config.cacheBehaviors().items()).singleElement()
+				.satisfies(behavior -> assertThat(behavior.pathPattern()).isEqualTo("/api/*"));
+
+		provider.ensureSite(spec(REV1, 1, null));
+		assertThat(config.cacheBehaviors().quantity()).as("and removed when the service goes").isZero();
+		assertThat(origin("api")).isNull();
+	}
+
+	@Test
 	void aDistributionWithTheSitesMarkerButNotItsTagsIsNeverTouched() {
 		deployed(REV1, 1, null);
 		tags = List.of(Tag.builder().key("managed-by").value("someone-else").build());
@@ -293,6 +313,45 @@ class CloudFrontSiteProviderTest {
 		provider.ensureSite(spec(revision, generation, apiHost));
 		assertThat(provider.ensureSite(spec(revision, generation, apiHost)).status()).isEqualTo(SiteState.Status.DEPLOYED);
 		deleted = false;
+	}
+
+	/** What CloudFront does on creation and update: fills in the settings left out. */
+	private static DistributionConfig withCloudFrontDefaults(DistributionConfig config) {
+		List<Origin> origins = config.origins().items().stream().map(origin -> {
+			Origin.Builder builder = origin.toBuilder()
+					.connectionAttempts(origin.connectionAttempts() == null ? 3 : origin.connectionAttempts())
+					.connectionTimeout(origin.connectionTimeout() == null ? 10 : origin.connectionTimeout());
+			if (origin.customOriginConfig() != null) {
+				builder.customOriginConfig(origin.customOriginConfig().toBuilder()
+						.originReadTimeout(origin.customOriginConfig().originReadTimeout() == null ? 30
+								: origin.customOriginConfig().originReadTimeout())
+						.originKeepaliveTimeout(origin.customOriginConfig().originKeepaliveTimeout() == null ? 5
+								: origin.customOriginConfig().originKeepaliveTimeout())
+						.build());
+			}
+			return builder.build();
+		}).toList();
+		return config.toBuilder()
+				.origins(config.origins().toBuilder().items(origins).build())
+				.defaultCacheBehavior(config.defaultCacheBehavior().toBuilder()
+						.smoothStreaming(config.defaultCacheBehavior().smoothStreaming() == null ? Boolean.FALSE
+								: config.defaultCacheBehavior().smoothStreaming())
+						.build())
+				.build();
+	}
+
+	/** What CloudFront refuses on update: "OriginReadTimeout is required for updates", and the like. */
+	private static void rejectMissingDefaults(DistributionConfig config) {
+		for (Origin origin : config.origins().items()) {
+			if (origin.customOriginConfig() != null && origin.customOriginConfig().originReadTimeout() == null) {
+				throw software.amazon.awssdk.services.cloudfront.model.IllegalUpdateException.builder()
+						.message("OriginReadTimeout is required for updates.").build();
+			}
+		}
+		if (config.defaultCacheBehavior().smoothStreaming() == null) {
+			throw software.amazon.awssdk.services.cloudfront.model.IllegalUpdateException.builder()
+					.message("SmoothStreaming is required for updates.").build();
+		}
 	}
 
 	private Distribution distribution() {
