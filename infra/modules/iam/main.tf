@@ -429,9 +429,11 @@ data "aws_iam_policy_document" "control_plane" {
   }
 
   # Static sites (Phase 3 item 3, ADR 0024): builds under sites/ in one bucket, and one CloudFront
-  # distribution per site. Distributions must be created with managed-by=paas, and only those can
-  # be read, changed, invalidated or deleted: the platform's own front door (managed-by=terraform)
-  # is out of reach.
+  # distribution per site. CloudFront cannot condition CreateDistribution on tags, so the tags are
+  # enforced on TagResource, which CreateDistributionWithTags also needs; only distributions
+  # tagged managed-by=paas can then be read, changed, invalidated or deleted. TagResource could
+  # otherwise relabel another distribution as the platform's, so it is refused on anything tagged
+  # differently, and the platform's own front door is denied outright.
   dynamic "statement" {
     for_each = var.sites_bucket_arn == null ? [] : [1]
     content {
@@ -461,9 +463,20 @@ data "aws_iam_policy_document" "control_plane" {
   dynamic "statement" {
     for_each = var.sites_bucket_arn == null ? [] : [1]
     content {
-      sid       = "CreateTaggedSiteDistributions"
+      sid     = "CreateSiteDistributions"
+      effect  = "Allow"
+      actions = ["cloudfront:CreateDistribution"]
+      # The distribution has no ARN before it exists; IAM matches creation only against "*".
+      resources = ["*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.sites_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "TagOnlyAsThePlatformAndOnlyItsOwn"
       effect    = "Allow"
-      actions   = ["cloudfront:CreateDistribution", "cloudfront:TagResource"]
+      actions   = ["cloudfront:TagResource"]
       resources = [local.distributions_arn]
 
       condition {
@@ -471,6 +484,22 @@ data "aws_iam_policy_document" "control_plane" {
         variable = "aws:RequestTag/managed-by"
         values   = ["paas"]
       }
+
+      condition {
+        test     = "StringEqualsIfExists"
+        variable = "aws:ResourceTag/managed-by"
+        values   = ["paas"]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = length(var.protected_distribution_arns) == 0 ? [] : [1]
+    content {
+      sid       = "NeverTouchThePlatformsFrontDoor"
+      effect    = "Deny"
+      actions   = ["cloudfront:*"]
+      resources = var.protected_distribution_arns
     }
   }
 

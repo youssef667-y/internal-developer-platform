@@ -63,6 +63,7 @@ module "iam" {
   vpc_id                               = module.network.vpc_id
   addons_db_subnet_group_name          = module.network.addons_db_subnet_group_name
   sites_bucket_arn                     = local.aws_frontend ? module.sites[0].bucket_arn : null
+  protected_distribution_arns          = local.aws_frontend ? [module.frontend[0].distribution_arn] : []
   tags                                 = local.common_tags
 }
 

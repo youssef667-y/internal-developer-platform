@@ -42,3 +42,9 @@ variable "sites_bucket_arn" {
   type        = string
   default     = null
 }
+
+variable "protected_distribution_arns" {
+  description = "CloudFront distributions the control plane may never touch: the platform's own front door."
+  type        = list(string)
+  default     = []
+}

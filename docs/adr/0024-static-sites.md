@@ -64,7 +64,7 @@ Deleting a service that a live site uses is refused (`409 SERVICE_IN_USE`); dele
 
 ### Permissions
 
-The control plane may write and delete only under `sites/` in the sites bucket, create distributions only with the tag `managed-by=paas`, and read, change, invalidate or delete only distributions carrying it. The platform's own front door is tagged `managed-by=terraform` and is out of its reach.
+The control plane may write and delete only under `sites/` in the sites bucket, and read, change, invalidate or delete only distributions tagged `managed-by=paas`. CloudFront cannot condition `CreateDistribution` on tags, so the tag is enforced on `TagResource`, which creating a distribution with tags also needs; the provider never creates one without them. `TagResource` is refused on a distribution tagged otherwise, and an explicit Deny covers every CloudFront action on the platform's own front door: without it, the control plane could have relabelled the front door `managed-by=paas` and then changed it. The IAM policy simulator showed that gap before the feature was used.
 
 ## Consequences
 
