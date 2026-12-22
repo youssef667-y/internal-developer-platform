@@ -25,11 +25,12 @@ variable "tags" {
 
 variable "deploy" {
   type = object({
-    ecr_repository_arn          = string
-    ecs_service_arn             = string
-    task_role_arns              = list(string)
-    ui_bucket_arn               = optional(string)
-    cloudfront_distribution_arn = optional(string)
+    ecr_repository_arn    = string
+    ecs_service_arn       = string
+    task_role_arns        = list(string)
+    ui_ecr_repository_arn = optional(string)
+    ui_ecs_service_arn    = optional(string)
+    ui_task_role_arns     = optional(list(string), [])
   })
   description = "What the gated CD workflow may deploy to; the UI fields are null when the UI is not hosted on AWS. Null: no deploy role."
   default     = null

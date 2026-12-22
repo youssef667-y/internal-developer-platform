@@ -16,21 +16,13 @@ variable "origin_header_name" {
 }
 
 variable "origin_header_value" {
-  type      = string
-  sensitive = true
-}
-
-variable "cognito_domain" {
   type        = string
-  description = "Hosted UI base URL."
+  sensitive   = true
+  description = "Sent with /api/* requests; the control plane's listener rule matches it."
 }
 
-variable "cognito_client_id" {
-  type = string
-}
-
-variable "grafana_url" {
+variable "ui_origin_header_value" {
   type        = string
-  description = "Grafana's URL for the UI's Metrics button; null hides it."
-  default     = null
+  sensitive   = true
+  description = "Sent with every other request; the UI service's listener rule matches it."
 }

@@ -1,9 +1,12 @@
-# The React UI on S3 and CloudFront (Phase 2). One distribution, two origins:
-#   /        -> the private S3 bucket (origin access control; the bucket is never public)
-#   /api/*   -> the platform's ALB, with a secret header the control plane's listener rule needs
-# The UI calls /api/... on its own domain: no CORS, no API URL in the build, and HTTPS from the
-# browser to CloudFront with CloudFront's certificate. A CloudFront Function strips the /api prefix,
-# so the control plane serves the same paths as everywhere else.
+# The platform's front door (Phase 2; UI moved to ECS by ADR 0023). One CloudFront distribution,
+# both origins on the platform's ALB, each with its own secret header value:
+#   /api/*   -> the control plane (the API's value; a CloudFront Function strips the /api prefix,
+#               so the control plane serves the same paths as everywhere else)
+#   /        -> the UI service, nginx on ECS (the UI's value)
+# The ALB forwards on the header alone, so nothing reaches either service around CloudFront.
+# CloudFront gives HTTPS with its own certificate: the ALB has none without a custom domain, and
+# Cognito only redirects to HTTPS. The UI calls /api/... on its own domain: no CORS, no API URL in
+# the build.
 
 data "aws_cloudfront_cache_policy" "caching_optimized" {
   name = "Managed-CachingOptimized"
@@ -18,101 +21,8 @@ data "aws_cloudfront_response_headers_policy" "security_headers" {
 }
 
 locals {
-  s3_origin_id  = "ui"
+  ui_origin_id  = "ui"
   api_origin_id = "control-plane"
-}
-
-resource "aws_s3_bucket" "ui" {
-  #checkov:skip=CKV_AWS_18:Access logging adds a second bucket; CloudFront is the only reader.
-  #checkov:skip=CKV_AWS_144:Cross-region replication is not needed for a rebuildable static site.
-  #checkov:skip=CKV_AWS_145:SSE-S3 encryption; a customer managed KMS key adds cost.
-  #checkov:skip=CKV2_AWS_62:No event notifications are needed.
-  #checkov:skip=CKV2_AWS_61:Every deploy replaces the files; old builds stay in Git.
-  bucket_prefix = "${var.name}-ui-"
-  # Only build output lives here, rebuilt by CD, so destroying the bucket loses nothing.
-  force_destroy = true
-  tags          = var.tags
-}
-
-resource "aws_s3_bucket_public_access_block" "ui" {
-  bucket                  = aws_s3_bucket.ui.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-resource "aws_s3_bucket_ownership_controls" "ui" {
-  bucket = aws_s3_bucket.ui.id
-  rule {
-    object_ownership = "BucketOwnerEnforced"
-  }
-}
-
-resource "aws_s3_bucket_server_side_encryption_configuration" "ui" {
-  bucket = aws_s3_bucket.ui.id
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
-    }
-  }
-}
-
-resource "aws_s3_bucket_versioning" "ui" {
-  bucket = aws_s3_bucket.ui.id
-  versioning_configuration {
-    status = "Enabled"
-  }
-}
-
-resource "aws_s3_bucket_lifecycle_configuration" "ui" {
-  bucket = aws_s3_bucket.ui.id
-
-  rule {
-    id     = "expire-old-builds"
-    status = "Enabled"
-    filter {}
-
-    noncurrent_version_expiration {
-      noncurrent_days = 7
-    }
-
-    abort_incomplete_multipart_upload {
-      days_after_initiation = 1
-    }
-  }
-}
-
-resource "aws_cloudfront_origin_access_control" "ui" {
-  name                              = "${var.name}-ui"
-  origin_access_control_origin_type = "s3"
-  signing_behavior                  = "always"
-  signing_protocol                  = "sigv4"
-}
-
-data "aws_iam_policy_document" "ui" {
-  statement {
-    sid       = "CloudFrontReadsTheUi"
-    effect    = "Allow"
-    actions   = ["s3:GetObject"]
-    resources = ["${aws_s3_bucket.ui.arn}/*"]
-
-    principals {
-      type        = "Service"
-      identifiers = ["cloudfront.amazonaws.com"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "AWS:SourceArn"
-      values   = [aws_cloudfront_distribution.this.arn]
-    }
-  }
-}
-
-resource "aws_s3_bucket_policy" "ui" {
-  bucket = aws_s3_bucket.ui.id
-  policy = data.aws_iam_policy_document.ui.json
 }
 
 resource "aws_cloudfront_function" "strip_api_prefix" {
@@ -166,21 +76,15 @@ resource "aws_cloudfront_distribution" "this" {
   #checkov:skip=CKV_AWS_174:The default CloudFront certificate (no custom domain) cannot pin a TLS policy.
   #checkov:skip=CKV2_AWS_42:No custom domain in the sandbox; see CKV_AWS_174.
   #checkov:skip=CKV_AWS_374:No geo restriction for an internal tool.
-  comment             = "${var.name}: UI and API"
-  enabled             = true
-  is_ipv6_enabled     = true
-  http_version        = "http2and3"
-  price_class         = "PriceClass_100"
-  default_root_object = "index.html"
+  #checkov:skip=CKV2_AWS_32:The managed security headers policy is attached to both behaviors.
+  comment         = "${var.name}: UI and API"
+  enabled         = true
+  is_ipv6_enabled = true
+  http_version    = "http2and3"
+  price_class     = "PriceClass_100"
 
   origin {
-    origin_id                = local.s3_origin_id
-    domain_name              = aws_s3_bucket.ui.bucket_regional_domain_name
-    origin_access_control_id = aws_cloudfront_origin_access_control.ui.id
-  }
-
-  origin {
-    origin_id   = local.api_origin_id
+    origin_id   = local.ui_origin_id
     domain_name = var.alb_dns_name
 
     custom_origin_config {
@@ -193,12 +97,31 @@ resource "aws_cloudfront_distribution" "this" {
 
     custom_header {
       name  = var.origin_header_name
+      value = var.ui_origin_header_value
+    }
+  }
+
+  origin {
+    origin_id   = local.api_origin_id
+    domain_name = var.alb_dns_name
+
+    custom_origin_config {
+      origin_protocol_policy = "http-only"
+      http_port              = 80
+      https_port             = 443
+      origin_ssl_protocols   = ["TLSv1.2"]
+    }
+
+    custom_header {
+      name  = var.origin_header_name
       value = var.origin_header_value
     }
   }
 
+  # The UI: nginx sends Cache-Control (hashed assets for a year, everything else no-cache), and
+  # CachingOptimized follows it. No viewer header reaches the origin.
   default_cache_behavior {
-    target_origin_id           = local.s3_origin_id
+    target_origin_id           = local.ui_origin_id
     viewer_protocol_policy     = "redirect-to-https"
     allowed_methods            = ["GET", "HEAD", "OPTIONS"]
     cached_methods             = ["GET", "HEAD"]
@@ -234,20 +157,5 @@ resource "aws_cloudfront_distribution" "this" {
     cloudfront_default_certificate = true
   }
 
-  tags = var.tags
-}
-
-# Runtime settings for the UI (ui/src/config.ts), so one build works in every environment. CD
-# uploads the build with --exclude config.json and never overwrites this file.
-resource "aws_s3_object" "config" {
-  bucket        = aws_s3_bucket.ui.id
-  key           = "config.json"
-  content_type  = "application/json"
-  cache_control = "no-cache"
-  content = jsonencode({
-    apiBase    = "/api"
-    cognito    = { domain = var.cognito_domain, clientId = var.cognito_client_id }
-    grafanaUrl = var.grafana_url
-  })
   tags = var.tags
 }

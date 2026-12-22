@@ -1,0 +1,34 @@
+# Rendered at container start: ${COGNITO_DOMAIN}, ${COGNITO_CLIENT_ID} and ${GRAFANA_URL} come from
+# the task definition. CloudFront terminates TLS and adds the security headers.
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+    server_tokens off;
+
+    # Runtime settings for the UI (src/config.ts). An empty Grafana URL hides the Metrics button.
+    location = /config.json {
+        default_type application/json;
+        add_header Cache-Control "no-cache" always;
+        return 200 '{"apiBase":"/api","cognito":{"domain":"${COGNITO_DOMAIN}","clientId":"${COGNITO_CLIENT_ID}"},"grafanaUrl":"${GRAFANA_URL}"}';
+    }
+
+    # The load balancer's health check.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # Vite puts a content hash in every asset name, so they can be cached for good.
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        try_files $uri =404;
+    }
+
+    # Everything else is the single-page app: unknown paths get index.html, never cached.
+    location / {
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+}
