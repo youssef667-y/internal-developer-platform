@@ -1,5 +1,7 @@
-# Shell scripts run on Linux (CodeBuild, containers, CI) even when checked out on Windows.
-*.sh text eol=lf
-gradlew text eol=lf
+# LF everywhere, also on Windows checkouts: shell scripts run on Linux (CodeBuild, containers, CI),
+# and Terraform heredocs (CloudFront Functions, buildspecs) must not pick up CR characters.
+* text=auto eol=lf
 *.bat text eol=crlf
 *.jar binary
+*.png binary
+*.gif binary
