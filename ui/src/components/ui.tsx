@@ -1,6 +1,14 @@
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from 'react'
 import { ApiError } from '../api'
-import type { AddonStatus, ApplicationState, Condition, DeploymentKind, DeploymentStatus, ServiceStatus } from '../types'
+import type {
+  AddonStatus,
+  ApplicationState,
+  Condition,
+  DeploymentKind,
+  DeploymentStatus,
+  ServiceStatus,
+  SiteStatus,
+} from '../types'
 
 type Tone = 'green' | 'blue' | 'amber' | 'red' | 'slate' | 'violet'
 
@@ -69,6 +77,23 @@ const ADDON_TONES: Record<AddonStatus, Tone> = {
 export function AddonStatusBadge({ status }: { status: AddonStatus }) {
   return (
     <Badge tone={ADDON_TONES[status]} pulse={status === 'CREATING' || status === 'DELETING'}>
+      {status.toLowerCase()}
+    </Badge>
+  )
+}
+
+const SITE_TONES: Record<SiteStatus, Tone> = {
+  CREATING: 'blue',
+  DEPLOYING: 'blue',
+  LIVE: 'green',
+  DEGRADED: 'amber',
+  DELETING: 'slate',
+  DELETED: 'slate',
+}
+
+export function SiteStatusBadge({ status }: { status: SiteStatus }) {
+  return (
+    <Badge tone={SITE_TONES[status]} pulse={status === 'CREATING' || status === 'DEPLOYING' || status === 'DELETING'}>
       {status.toLowerCase()}
     </Badge>
   )

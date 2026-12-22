@@ -14,6 +14,7 @@ import type {
   Revision,
   Secrets,
   Service,
+  Site,
 } from './types'
 
 /** An error answer of the API: {"code": "...", "message": "..."}. */
@@ -52,6 +53,11 @@ export interface Api {
   createAddon(applicationId: string, name: string): Promise<Addon>
   addon(id: string): Promise<Addon>
   deleteAddon(id: string, confirm: string): Promise<Addon>
+  createSite(applicationId: string, name: string, api: string | null, archive: File): Promise<Site>
+  site(id: string): Promise<Site>
+  deploySite(id: string, archive: File): Promise<Site>
+  rollbackSite(id: string, revision: number): Promise<Site>
+  deleteSite(id: string, confirm: string): Promise<Site>
 }
 
 export function createApi(config: AppConfig, onSignedOut: () => void): Api {
@@ -63,13 +69,15 @@ export function createApi(config: AppConfig, onSignedOut: () => void): Api {
         headers.Authorization = `Bearer ${token}`
       }
     }
-    if (body !== undefined) {
+    const form = body instanceof FormData
+    if (body !== undefined && !form) {
       headers['Content-Type'] = 'application/json'
     }
     const response = await fetch(`${config.apiBase}${path}`, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      // The browser sets the multipart boundary itself.
+      body: body === undefined ? undefined : form ? body : JSON.stringify(body),
     })
     const text = await response.text()
     if (!response.ok) {
@@ -127,5 +135,21 @@ export function createApi(config: AppConfig, onSignedOut: () => void): Api {
     addon: (id) => request('GET', `/addons/${encodeURIComponent(id)}`),
     deleteAddon: (id, confirm) =>
       request('DELETE', `/addons/${encodeURIComponent(id)}?confirm=${encodeURIComponent(confirm)}`),
+    createSite: (applicationId, name, api, archive) => {
+      const form = new FormData()
+      form.set('name', name)
+      if (api) form.set('api', api)
+      form.set('archive', archive)
+      return request('POST', `${applications(applicationId)}/sites`, form)
+    },
+    site: (id) => request('GET', `/sites/${encodeURIComponent(id)}`),
+    deploySite: (id, archive) => {
+      const form = new FormData()
+      form.set('archive', archive)
+      return request('POST', `/sites/${encodeURIComponent(id)}/revisions`, form)
+    },
+    rollbackSite: (id, revision) => request('POST', `/sites/${encodeURIComponent(id)}/rollback`, { revision }),
+    deleteSite: (id, confirm) =>
+      request('DELETE', `/sites/${encodeURIComponent(id)}?confirm=${encodeURIComponent(confirm)}`),
   }
 }

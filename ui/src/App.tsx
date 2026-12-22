@@ -7,6 +7,7 @@ import { ApplicationList } from './components/ApplicationList'
 import { CreateService } from './components/CreateService'
 import { ServiceDetail } from './components/ServiceDetail'
 import { ServiceList } from './components/ServiceList'
+import { SiteDetail } from './components/SiteDetail'
 import { Badge, Button, ErrorNote, Spinner } from './components/ui'
 import type { AppConfig } from './config'
 import { AppContextValue } from './context'
@@ -73,7 +74,7 @@ export function App({ config, signInError }: { config: AppConfig; signInError: s
                 Mini-PaaS
               </a>
               <nav className="flex gap-1 text-sm">
-                <NavLink href={links.applications()} active={route.page === 'applications' || route.page === 'application'}>
+                <NavLink href={links.applications()} active={route.page === 'applications' || route.page === 'application' || route.page === 'site'}>
                   Applications
                 </NavLink>
                 <NavLink href={links.services()} active={route.page === 'services' || route.page === 'service'}>
@@ -115,6 +116,8 @@ export function App({ config, signInError }: { config: AppConfig; signInError: s
             <ApplicationDetail id={route.id} />
           ) : route.page === 'service' ? (
             <ServiceDetail id={route.id} tab={route.tab} />
+          ) : route.page === 'site' ? (
+            <SiteDetail id={route.id} />
           ) : (
             <ServiceList />
           )}

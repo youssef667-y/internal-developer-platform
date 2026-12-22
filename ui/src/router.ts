@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 
 /**
  * Hash routes, so the static host needs no rewrite rules: #/services, #/services/{id}/{tab},
- * #/applications, #/applications/{id}, #/applications/{id}/new-service.
+ * #/applications, #/applications/{id}, #/applications/{id}/new-service, #/sites/{id}.
  */
 export const TABS = [
   'overview',
@@ -22,6 +22,7 @@ export type Route =
   | { page: 'service'; id: string; tab: Tab }
   | { page: 'applications' }
   | { page: 'application'; id: string }
+  | { page: 'site'; id: string }
 
 function parse(hash: string): Route {
   const [section, id, tab] = hash.replace(/^#\/?/, '').split('/')
@@ -33,6 +34,9 @@ function parse(hash: string): Route {
   }
   if (section === 'applications') {
     return { page: 'applications' }
+  }
+  if (section === 'sites' && id) {
+    return { page: 'site', id: decodeURIComponent(id) }
   }
   if (section === 'services' && id === 'new') {
     return { page: 'new' }
@@ -61,6 +65,7 @@ export const links = {
   applications: () => '#/applications',
   application: (id: string) => `#/applications/${encodeURIComponent(id)}`,
   newApplicationService: (id: string) => `#/applications/${encodeURIComponent(id)}/new-service`,
+  site: (id: string) => `#/sites/${encodeURIComponent(id)}`,
 }
 
 export function navigate(to: string): void {

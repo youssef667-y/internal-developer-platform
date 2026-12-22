@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Notes</title>
+    <link rel="stylesheet" href="/assets/style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Notes</h1>
+      <p class="muted">
+        A static site served by CloudFront from S3. It calls <code>/api/notes</code> on its own address; the
+        platform sends that to the <em>notes</em> service as <code>/notes</code>.
+      </p>
+      <form id="add">
+        <input id="text" maxlength="1000" placeholder="Write a note" required autocomplete="off" />
+        <button type="submit">Add</button>
+      </form>
+      <p id="status" class="muted" role="status"></p>
+      <ul id="notes"></ul>
+      <p class="muted small">Build <span id="build">1</span> · <span id="served"></span></p>
+    </main>
+    <script src="/assets/app.js"></script>
+  </body>
+</html>

@@ -166,8 +166,40 @@ export interface Addon {
 
 export type ApplicationState = 'READY' | 'PROGRESSING' | 'DEGRADED' | 'EMPTY' | 'DELETING' | 'DELETED'
 
+export type SiteStatus = 'CREATING' | 'DEPLOYING' | 'LIVE' | 'DEGRADED' | 'DELETING' | 'DELETED'
+
+/** One uploaded build of a static site. Builds are never changed, so any of them can be served again. */
+export interface SiteRevision {
+  number: number
+  files: number
+  bytes: number
+  createdBy: string
+  createdAt: string
+  live: boolean
+  desired: boolean
+}
+
+/** A frontend served by CloudFront from S3, with /api/* going to one of the application's services. */
+export interface Site {
+  id: string
+  applicationId: string
+  name: string
+  status: SiteStatus
+  ready: boolean
+  /** https://<id>.cloudfront.net, once the distribution exists. */
+  url: string | null
+  /** The service /api/* goes to, if any. */
+  api: string | null
+  liveRevision: number | null
+  desiredRevision: number | null
+  message: string | null
+  revisions: SiteRevision[]
+  createdAt: string
+  updatedAt: string
+}
+
 export interface Component {
-  kind: 'service' | 'addon'
+  kind: 'service' | 'addon' | 'site'
   id: string
   name: string
   type: string
@@ -176,6 +208,8 @@ export interface Component {
   message: string | null
   url: string | null
   needs: NeedView[] | null
+  /** For a site, the service its /api/* goes to. */
+  api: string | null
 }
 
 export interface Application {
