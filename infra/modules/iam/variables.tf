@@ -36,3 +36,9 @@ variable "addons_db_subnet_group_name" {
   type        = string
   description = "The DB subnet group add-on databases are created in."
 }
+
+variable "sites_bucket_arn" {
+  description = "The static sites bucket (ADR 0024); null when static sites are off."
+  type        = string
+  default     = null
+}

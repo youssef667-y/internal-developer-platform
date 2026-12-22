@@ -78,8 +78,16 @@ output "ui_url" {
   value       = one(module.frontend[*].url)
 }
 
-output "ui_bucket_name" {
-  value = one(module.frontend[*].bucket_name)
+output "ui_ecr_repository_url" {
+  value = module.ui_registry.repository_url
+}
+
+output "ui_service_name" {
+  value = one(module.ui[*].service_name)
+}
+
+output "ui_task_family" {
+  value = one(module.ui[*].task_family)
 }
 
 output "cloudfront_distribution_id" {
@@ -106,4 +114,17 @@ output "api_origin_header" {
   description = "The header the ALB requires on API requests; CloudFront adds it. To call the API without CloudFront: curl -H \"$(terraform output -raw api_origin_header)\" http://<alb>/services"
   value       = local.aws_control_plane ? "X-Mini-Paas-Origin: ${terraform_data.origin_header[0].output}" : null
   sensitive   = true
+}
+
+output "image_builder_project" {
+  value = one(module.image_builder[*].project_name)
+}
+
+output "image_builder_bucket" {
+  value = one(module.image_builder[*].source_bucket)
+}
+
+output "sites_bucket" {
+  description = "Where static sites' builds are stored (ADR 0024)."
+  value       = local.aws_frontend ? module.sites[0].bucket_name : null
 }

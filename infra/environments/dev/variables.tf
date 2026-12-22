@@ -85,6 +85,18 @@ variable "control_plane_image_tag" {
   default     = null
 }
 
+variable "image_builder_enabled" {
+  type        = bool
+  description = "Create a CodeBuild project that builds images inside AWS, for a slow uplink (scripts/build-in-aws.sh). Free while idle."
+  default     = false
+}
+
+variable "ui_image_tag" {
+  type        = string
+  description = "Tag of the platform UI image in the UI ECR repository (ui/Dockerfile). Null: the control plane's tag, as CD builds both from one commit."
+  default     = null
+}
+
 variable "database_deletion_protection" {
   type        = bool
   description = "Refuse to delete the control plane's database. Set to false and apply before destroying; a final snapshot is always taken."
@@ -100,7 +112,8 @@ variable "database_backup_retention_days" {
 variable "cloudfront_enabled" {
   type        = bool
   description = <<-EOT
-    Host the UI on S3 and CloudFront, and route the API through it. New AWS accounts must be
+    Put CloudFront in front of the platform: the UI service on ECS and the API under /api, over
+    HTTPS (ADR 0023), and let teams deploy static sites (ADR 0024). New AWS accounts must be
     verified by AWS Support before they can create CloudFront distributions; until then set this to
     false. The API is then reachable only with the origin header, and the UI runs elsewhere.
   EOT

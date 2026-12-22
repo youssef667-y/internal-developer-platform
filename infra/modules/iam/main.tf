@@ -21,6 +21,9 @@ locals {
   addon_snapshots_arn = "arn:aws:rds:${local.region}:${local.account_id}:snapshot:paas-*"
   addon_secrets_arn   = "arn:aws:secretsmanager:${local.region}:${local.account_id}:secret:paas/*/addons/*"
   security_groups_arn = "arn:aws:ec2:${local.region}:${local.account_id}:security-group/*"
+
+  # Static sites (ADR 0024): CloudFront is global, so its ARNs have no region.
+  distributions_arn = "arn:aws:cloudfront::${local.account_id}:distribution/*"
 }
 
 data "aws_iam_policy_document" "ecs_task_assume_role" {
@@ -422,6 +425,86 @@ data "aws_iam_policy_document" "control_plane" {
       test     = "StringEquals"
       variable = "iam:AWSServiceName"
       values   = ["rds.amazonaws.com"]
+    }
+  }
+
+  # Static sites (Phase 3 item 3, ADR 0024): builds under sites/ in one bucket, and one CloudFront
+  # distribution per site. Distributions must be created with managed-by=paas, and only those can
+  # be read, changed, invalidated or deleted: the platform's own front door (managed-by=terraform)
+  # is out of reach.
+  dynamic "statement" {
+    for_each = var.sites_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "WriteSiteBuilds"
+      effect    = "Allow"
+      actions   = ["s3:PutObject", "s3:DeleteObject"]
+      resources = ["${var.sites_bucket_arn}/sites/*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.sites_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "ListSiteBuilds"
+      effect    = "Allow"
+      actions   = ["s3:ListBucket"]
+      resources = [var.sites_bucket_arn]
+
+      condition {
+        test     = "StringLike"
+        variable = "s3:prefix"
+        values   = ["sites/*"]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.sites_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "CreateTaggedSiteDistributions"
+      effect    = "Allow"
+      actions   = ["cloudfront:CreateDistribution", "cloudfront:TagResource"]
+      resources = [local.distributions_arn]
+
+      condition {
+        test     = "StringEquals"
+        variable = "aws:RequestTag/managed-by"
+        values   = ["paas"]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.sites_bucket_arn == null ? [] : [1]
+    content {
+      sid    = "ManageOwnSiteDistributions"
+      effect = "Allow"
+      actions = [
+        "cloudfront:CreateInvalidation",
+        "cloudfront:DeleteDistribution",
+        "cloudfront:GetDistribution",
+        "cloudfront:GetDistributionConfig",
+        "cloudfront:GetInvalidation",
+        "cloudfront:ListTagsForResource",
+        "cloudfront:UpdateDistribution"
+      ]
+      resources = [local.distributions_arn]
+
+      condition {
+        test     = "StringEquals"
+        variable = "aws:ResourceTag/managed-by"
+        values   = ["paas"]
+      }
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.sites_bucket_arn == null ? [] : [1]
+    content {
+      sid       = "FindSiteDistributions"
+      effect    = "Allow"
+      actions   = ["cloudfront:ListDistributions"]
+      resources = ["*"]
     }
   }
 
