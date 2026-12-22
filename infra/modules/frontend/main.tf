@@ -77,11 +77,12 @@ resource "aws_cloudfront_distribution" "this" {
   #checkov:skip=CKV2_AWS_42:No custom domain in the sandbox; see CKV_AWS_174.
   #checkov:skip=CKV_AWS_374:No geo restriction for an internal tool.
   #checkov:skip=CKV2_AWS_32:The managed security headers policy is attached to both behaviors.
-  comment         = "${var.name}: UI and API"
-  enabled         = true
-  is_ipv6_enabled = true
-  http_version    = "http2and3"
-  price_class     = "PriceClass_100"
+  comment             = "${var.name}: UI and API"
+  enabled             = true
+  is_ipv6_enabled     = true
+  http_version        = "http2and3"
+  price_class         = "PriceClass_100"
+  default_root_object = "index.html"
 
   origin {
     origin_id   = local.ui_origin_id
