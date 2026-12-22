@@ -6,6 +6,10 @@ step. It calls `/api/notes` on its own address; the site's CloudFront distributi
 to the application's notes service with the `/api` prefix removed, so there is no CORS and no API
 URL to configure.
 
+Caching: files under `assets/` are cached by browsers for a year, which suits the content-hashed
+names that Vite and similar tools put there. Everything else, like this example's `app.js`, is
+revalidated on every request, so a new build shows at once.
+
 ## Deploy
 
 1. In an application with the notes service running (see [its README](../notes/README.md)), add a
