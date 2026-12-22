@@ -257,8 +257,10 @@ class CloudFrontSiteProviderTest {
 		assertThat(origin("api").customOriginConfig().originReadTimeout()).isEqualTo(30);
 		assertThat(origin("api").customOriginConfig().originKeepaliveTimeout()).isEqualTo(5);
 		assertThat(config.defaultCacheBehavior().smoothStreaming()).as("kept from creation").isFalse();
-		assertThat(config.cacheBehaviors().items()).singleElement()
-				.satisfies(behavior -> assertThat(behavior.pathPattern()).isEqualTo("/api/*"));
+		assertThat(config.cacheBehaviors().items()).singleElement().satisfies(behavior -> {
+			assertThat(behavior.pathPattern()).isEqualTo("/api/*");
+			assertThat(behavior.smoothStreaming()).isFalse();
+		});
 
 		provider.ensureSite(spec(REV1, 1, null));
 		assertThat(config.cacheBehaviors().quantity()).as("and removed when the service goes").isZero();
@@ -348,9 +350,10 @@ class CloudFrontSiteProviderTest {
 						.message("OriginReadTimeout is required for updates.").build();
 			}
 		}
-		if (config.defaultCacheBehavior().smoothStreaming() == null) {
-			throw software.amazon.awssdk.services.cloudfront.model.IllegalUpdateException.builder()
-					.message("SmoothStreaming is required for updates.").build();
+		if (config.defaultCacheBehavior().smoothStreaming() == null || config.cacheBehaviors().items() != null
+				&& config.cacheBehaviors().items().stream().anyMatch(behavior -> behavior.smoothStreaming() == null)) {
+			throw software.amazon.awssdk.services.cloudfront.model.InvalidArgumentException.builder()
+					.message("The parameter SmoothStreaming flag is missing.").build();
 		}
 	}
 

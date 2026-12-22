@@ -37,6 +37,7 @@ import software.amazon.awssdk.services.cloudfront.model.GetDistributionConfigRes
 import software.amazon.awssdk.services.cloudfront.model.HttpVersion;
 import software.amazon.awssdk.services.cloudfront.model.Invalidation;
 import software.amazon.awssdk.services.cloudfront.model.InvalidationBatch;
+import software.amazon.awssdk.services.cloudfront.model.LambdaFunctionAssociations;
 import software.amazon.awssdk.services.cloudfront.model.Method;
 import software.amazon.awssdk.services.cloudfront.model.NoSuchDistributionException;
 import software.amazon.awssdk.services.cloudfront.model.Origin;
@@ -51,6 +52,8 @@ import software.amazon.awssdk.services.cloudfront.model.S3OriginConfig;
 import software.amazon.awssdk.services.cloudfront.model.SslProtocol;
 import software.amazon.awssdk.services.cloudfront.model.Tag;
 import software.amazon.awssdk.services.cloudfront.model.Tags;
+import software.amazon.awssdk.services.cloudfront.model.TrustedKeyGroups;
+import software.amazon.awssdk.services.cloudfront.model.TrustedSigners;
 import software.amazon.awssdk.services.cloudfront.model.ViewerCertificate;
 import software.amazon.awssdk.services.cloudfront.model.ViewerProtocolPolicy;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -215,6 +218,28 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 	 * The comment starts with this marker; it is how a site's distribution is found when its id was
 	 * not recorded, for example after a crash between creating it and recording it.
 	 */
+	/**
+	 * A new behaviour, with explicit values for what CloudFront otherwise fills in itself on
+	 * creation but requires in every update ("The parameter SmoothStreaming flag is missing").
+	 */
+	private static CacheBehavior.Builder newCacheBehavior() {
+		return CacheBehavior.builder()
+				.smoothStreaming(false)
+				.fieldLevelEncryptionId("")
+				.trustedSigners(TrustedSigners.builder().enabled(false).quantity(0).build())
+				.trustedKeyGroups(TrustedKeyGroups.builder().enabled(false).quantity(0).build())
+				.lambdaFunctionAssociations(LambdaFunctionAssociations.builder().quantity(0).build());
+	}
+
+	private static DefaultCacheBehavior.Builder newDefaultCacheBehavior() {
+		return DefaultCacheBehavior.builder()
+				.smoothStreaming(false)
+				.fieldLevelEncryptionId("")
+				.trustedSigners(TrustedSigners.builder().enabled(false).quantity(0).build())
+				.trustedKeyGroups(TrustedKeyGroups.builder().enabled(false).quantity(0).build())
+				.lambdaFunctionAssociations(LambdaFunctionAssociations.builder().quantity(0).build());
+	}
+
 	/** An origin's current settings to change, or explicit defaults for a new one. */
 	private static Origin.Builder startFrom(Origin current) {
 		return current == null ? Origin.builder().connectionAttempts(3).connectionTimeout(10) : current.toBuilder();
@@ -287,7 +312,7 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 							.filter(behavior -> API_PATH.equals(behavior.pathPattern()))
 							.findFirst()
 							.orElse(null);
-			behaviors.add((currentBehavior == null ? CacheBehavior.builder() : currentBehavior.toBuilder())
+			behaviors.add((currentBehavior == null ? newCacheBehavior() : currentBehavior.toBuilder())
 					.pathPattern(API_PATH)
 					.targetOriginId(API_ORIGIN)
 					.viewerProtocolPolicy(ViewerProtocolPolicy.HTTPS_ONLY)
@@ -306,7 +331,7 @@ public class CloudFrontSiteProvider implements SiteProvider, AutoCloseable {
 				.defaultRootObject("index.html")
 				.origins(Origins.builder().quantity(origins.size()).items(origins).build())
 				.defaultCacheBehavior((base.defaultCacheBehavior() == null
-						? DefaultCacheBehavior.builder() : base.defaultCacheBehavior().toBuilder())
+						? newDefaultCacheBehavior() : base.defaultCacheBehavior().toBuilder())
 						.targetOriginId(SITE_ORIGIN)
 						.viewerProtocolPolicy(ViewerProtocolPolicy.REDIRECT_TO_HTTPS)
 						.allowedMethods(methods(List.of(Method.GET, Method.HEAD)))
