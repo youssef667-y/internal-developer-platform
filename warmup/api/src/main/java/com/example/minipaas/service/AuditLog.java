@@ -42,6 +42,13 @@ public class AuditLog {
 				addonId, details));
 	}
 
+	/** An event about a static site. */
+	@Transactional(propagation = Propagation.MANDATORY)
+	public void recordForSite(String action, UUID applicationId, UUID siteId, Map<String, ?> details) {
+		events.save(AuditEvent.ofSite(clock.instant(), lookup.tenantId(), actor.name(), action, applicationId, siteId,
+				details));
+	}
+
 	@Transactional(readOnly = true)
 	public Page<AuditEventResponse> list(UUID serviceId, Pageable pageable) {
 		UUID tenantId = lookup.tenantId();

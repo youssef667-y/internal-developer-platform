@@ -11,6 +11,9 @@ import com.example.minipaas.domain.RevisionRepository;
 import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
 import com.example.minipaas.domain.ServiceStatus;
+import com.example.minipaas.domain.Site;
+import com.example.minipaas.domain.SiteRepository;
+import com.example.minipaas.domain.SiteStatus;
 import com.example.minipaas.provider.aws.AwsCalls;
 import java.time.Clock;
 import java.time.Instant;
@@ -34,9 +37,11 @@ import org.springframework.transaction.annotation.Transactional;
 public class ApplicationService {
 
 	static final String WEB_SERVICE = "web-service";
+	static final String STATIC_SITE = "static-site";
 
 	private final ApplicationRepository applications;
 	private final AddonRepository addons;
+	private final SiteRepository sites;
 	private final ServiceRepository services;
 	private final RevisionRepository revisions;
 	private final AddonNeeds needs;
@@ -48,6 +53,7 @@ public class ApplicationService {
 	ApplicationService(
 			ApplicationRepository applications,
 			AddonRepository addons,
+			SiteRepository sites,
 			ServiceRepository services,
 			RevisionRepository revisions,
 			AddonNeeds needs,
@@ -56,6 +62,7 @@ public class ApplicationService {
 			@Value("${platform.addons.max-per-tenant:2}") int maxAddonsPerTenant) {
 		this.applications = applications;
 		this.addons = addons;
+		this.sites = sites;
 		this.services = services;
 		this.revisions = revisions;
 		this.needs = needs;
@@ -89,9 +96,9 @@ public class ApplicationService {
 	}
 
 	/**
-	 * Deletes the application and everything in it, in reverse order: the services now, each
-	 * add-on once no live service needs it, with a final snapshot. {@code confirm} must repeat the
-	 * application's name.
+	 * Deletes the application and everything in it, in reverse order: the sites and services now,
+	 * each add-on once no live service needs it, with a final snapshot. {@code confirm} must repeat
+	 * the application's name.
 	 */
 	@Transactional
 	public ApplicationResponse delete(UUID applicationId, String confirm) {
@@ -103,6 +110,14 @@ public class ApplicationService {
 		Instant now = clock.instant();
 		application.markDeleting();
 		applications.save(application);
+		for (Site site : sites.findByApplicationIdAndStatusNotOrderByCreatedAt(applicationId, SiteStatus.DELETED)) {
+			if (!site.isDeletingOrDeleted()) {
+				site.markDeleting();
+				sites.save(site);
+				auditLog.recordForSite("site.delete", applicationId, site.getId(),
+						Map.of("name", site.getName(), "application", application.getName()));
+			}
+		}
 		for (Service service : services.findByApplicationIdAndStatusNotOrderByCreatedAt(applicationId, ServiceStatus.DELETED)) {
 			if (!service.isDeletingOrDeleted()) {
 				service.markDeleting();
@@ -224,7 +239,13 @@ public class ApplicationService {
 		for (Addon addon : appAddons) {
 			components.add(new ApplicationResponse.ComponentResponse("addon", addon.getId(), addon.getName(),
 					addon.getType(), addon.getStatus().name(), addon.getStatus() == AddonStatus.AVAILABLE,
-					AwsCalls.maskAccountIds(addon.getLastError()), null, List.of()));
+					AwsCalls.maskAccountIds(addon.getLastError()), null, List.of(), null));
+		}
+		Map<UUID, String> serviceNames = appServices.stream().collect(Collectors.toMap(Service::getId, Service::getName));
+		for (Site site : sites.findByApplicationIdAndStatusNotOrderByCreatedAt(application.getId(), SiteStatus.DELETED)) {
+			components.add(new ApplicationResponse.ComponentResponse("site", site.getId(), site.getName(), STATIC_SITE,
+					site.getStatus().name(), site.isLive(), SiteService.message(site), SiteService.url(site), List.of(),
+					site.getApiServiceId() == null ? null : serviceNames.get(site.getApiServiceId())));
 		}
 		List<ApplicationResponse.FinalSnapshotResponse> finalSnapshots = addons
 				.findByApplicationIdAndFinalSnapshotNameNotNullOrderByCreatedAt(application.getId()).stream()
@@ -245,6 +266,6 @@ public class ApplicationService {
 		}
 		return new ApplicationResponse.ComponentResponse("service", service.getId(), service.getName(), WEB_SERVICE,
 				service.getStatus().name(), ready, message, service.getUrl(),
-				revision == null ? List.of() : AddonNeeds.describe(revision, needed));
+				revision == null ? List.of() : AddonNeeds.describe(revision, needed), null);
 	}
 }

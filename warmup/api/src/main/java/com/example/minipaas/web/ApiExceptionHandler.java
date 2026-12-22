@@ -19,6 +19,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.support.MissingServletRequestPartException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
@@ -131,6 +134,17 @@ public class ApiExceptionHandler {
 		return ResponseEntity.status(HttpStatus.CONFLICT)
 				.body(ApiError.of("CONCURRENT_MODIFICATION",
 						"The service was modified by another request; retry the request"));
+	}
+
+	@ExceptionHandler(MaxUploadSizeExceededException.class)
+	ResponseEntity<ApiError> uploadTooLarge(MaxUploadSizeExceededException exception) {
+		return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
+				.body(ApiError.of("UPLOAD_TOO_LARGE", "The upload is larger than 25 MB"));
+	}
+
+	@ExceptionHandler({MissingServletRequestPartException.class, MissingServletRequestParameterException.class})
+	ResponseEntity<ApiError> missingPart(Exception exception) {
+		return ResponseEntity.badRequest().body(ApiError.of("VALIDATION_FAILED", exception.getMessage()));
 	}
 
 	@ExceptionHandler(MethodArgumentNotValidException.class)

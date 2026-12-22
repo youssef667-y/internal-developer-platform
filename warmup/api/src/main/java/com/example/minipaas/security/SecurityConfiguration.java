@@ -91,6 +91,11 @@ class SecurityConfiguration {
 						.hasRole(Role.DEVELOPER.name())
 						.requestMatchers(HttpMethod.GET, "/applications", "/applications/**", "/addons/**")
 						.hasRole(Role.VIEWER.name())
+						// Static sites (ADR 0024): deploying is a developer's job, deleting an admin's.
+						.requestMatchers(HttpMethod.DELETE, "/sites/*").hasRole(Role.ADMIN.name())
+						.requestMatchers(HttpMethod.POST, "/applications/*/sites", "/sites/*/revisions", "/sites/*/rollback")
+						.hasRole(Role.DEVELOPER.name())
+						.requestMatchers(HttpMethod.GET, "/sites/**").hasRole(Role.VIEWER.name())
 						.requestMatchers(HttpMethod.POST, "/services", "/services/*/deploy", "/services/*/rollback")
 						.hasRole(Role.DEVELOPER.name())
 						.requestMatchers(HttpMethod.PUT, "/services/*/env", "/services/*/secrets/*")

@@ -17,6 +17,10 @@ import com.example.minipaas.provider.logs.LogSource;
 import com.example.minipaas.provider.secrets.FakeSecretStore;
 import com.example.minipaas.provider.secrets.SecretStore;
 import com.example.minipaas.provider.secrets.SecretsManagerSecretStore;
+import com.example.minipaas.provider.site.CloudFrontSiteProvider;
+import com.example.minipaas.provider.site.FakeSiteProvider;
+import com.example.minipaas.provider.site.SiteProvider;
+import com.example.minipaas.provider.site.SiteSettings;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import java.io.IOException;
@@ -63,6 +67,14 @@ public class ProviderConfiguration {
 
 	@Bean
 	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
+	SiteProvider fakeSiteProvider(@Value("${provider.fake.site-deploy-observations:0}") int deployObservations) {
+		FakeSiteProvider provider = new FakeSiteProvider();
+		provider.setDeployObservations(deployObservations);
+		return provider;
+	}
+
+	@Bean
+	@ConditionalOnProperty(name = "provider.type", havingValue = "fake", matchIfMissing = true)
 	SecretStore fakeSecretStore() {
 		return new FakeSecretStore();
 	}
@@ -101,7 +113,8 @@ public class ProviderConfiguration {
 
 	@Configuration(proxyBeanMethods = false)
 	@ConditionalOnProperty(name = "provider.type", havingValue = "ecs")
-	@EnableConfigurationProperties({EcsProviderProperties.class, RdsProviderProperties.class})
+	@EnableConfigurationProperties({EcsProviderProperties.class, RdsProviderProperties.class,
+			SitesProviderProperties.class})
 	static class EcsProviderConfiguration {
 
 		/**
@@ -136,6 +149,20 @@ public class ProviderConfiguration {
 		}
 
 		/**
+		 * Static sites on S3 and CloudFront (ADR 0024). Without a bucket the platform runs, and
+		 * sites report that they are not configured.
+		 */
+		@Bean
+		SiteProvider cloudFrontSiteProvider(EcsProviderProperties ecs, SitesProviderProperties sites) {
+			if (sites.bucket() == null || sites.bucket().isBlank()) {
+				return SiteProvider.unavailable(
+						"static sites are not configured on this platform (PROVIDER_SITES_BUCKET is not set)");
+			}
+			return CloudFrontSiteProvider.forSettings(new SiteSettings(ecs.region(), sites.bucket(),
+					sites.originAccessControlId(), sites.spaFunctionArn(), sites.apiFunctionArn(), sites.albDnsName()));
+		}
+
+		/**
 		 * Container logs, from the log group the task definitions write to.
 		 */
 		@Bean
@@ -155,6 +182,19 @@ public class ProviderConfiguration {
 			@DefaultValue("20") int storageGb,
 			String engineVersion,
 			@DefaultValue("1") int backupRetentionDays) {
+	}
+
+	/**
+	 * Bound from {@code provider.sites.*}, or environment variables such as
+	 * {@code PROVIDER_SITES_BUCKET}.
+	 */
+	@ConfigurationProperties("provider.sites")
+	public record SitesProviderProperties(
+			String bucket,
+			String originAccessControlId,
+			String spaFunctionArn,
+			String apiFunctionArn,
+			String albDnsName) {
 	}
 
 	/**

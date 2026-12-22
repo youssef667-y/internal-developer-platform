@@ -7,6 +7,8 @@ dependencies {
 	implementation 'software.amazon.awssdk:cloudwatchlogs'
 	implementation 'software.amazon.awssdk:rds'
 	implementation 'software.amazon.awssdk:ec2'
+	implementation 'software.amazon.awssdk:s3'
+	implementation 'software.amazon.awssdk:cloudfront'
 	implementation 'com.fasterxml.jackson.core:jackson-databind'
 	testImplementation 'org.junit.jupiter:junit-jupiter'
 	testImplementation 'org.assertj:assertj-core'

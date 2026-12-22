@@ -11,6 +11,9 @@ import com.example.minipaas.domain.Revision;
 import com.example.minipaas.domain.RevisionRepository;
 import com.example.minipaas.domain.Service;
 import com.example.minipaas.domain.ServiceRepository;
+import com.example.minipaas.domain.Site;
+import com.example.minipaas.domain.SiteRepository;
+import com.example.minipaas.domain.SiteStatus;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -41,6 +44,7 @@ public class ServiceApplicationService {
 	private final ImagePolicy imagePolicy;
 	private final AuditLog auditLog;
 	private final AddonNeeds needs;
+	private final SiteRepository siteRepository;
 
 	ServiceApplicationService(
 			ServiceRepository serviceRepository,
@@ -51,7 +55,8 @@ public class ServiceApplicationService {
 			Deployments deployments,
 			ImagePolicy imagePolicy,
 			AuditLog auditLog,
-			AddonNeeds needs) {
+			AddonNeeds needs,
+			SiteRepository siteRepository) {
 		this.serviceRepository = serviceRepository;
 		this.revisionRepository = revisionRepository;
 		this.deploymentRepository = deploymentRepository;
@@ -61,6 +66,7 @@ public class ServiceApplicationService {
 		this.imagePolicy = imagePolicy;
 		this.auditLog = auditLog;
 		this.needs = needs;
+		this.siteRepository = siteRepository;
 	}
 
 	@Transactional
@@ -221,6 +227,17 @@ public class ServiceApplicationService {
 	@Transactional
 	public ServiceResponse delete(UUID serviceId) {
 		Service service = lookup.service(serviceId);
+		// A site whose /api/* goes here would be left calling nothing (ADR 0024). Deleting the whole
+		// application deletes both together.
+		List<String> sites = siteRepository.findByApiServiceIdAndStatusNot(serviceId, SiteStatus.DELETED).stream()
+				.filter(site -> !site.isDeletingOrDeleted())
+				.map(Site::getName)
+				.sorted()
+				.toList();
+		if (!sites.isEmpty() && !service.isDeletingOrDeleted()) {
+			throw PlatformException.conflict("SERVICE_IN_USE", "Service '" + service.getName()
+					+ "' serves /api/* for site " + String.join(", ", sites) + ": delete the site first");
+		}
 		service.markDeleting();
 		serviceRepository.save(service);
 		auditLog.record("service.delete", serviceId, Map.of("name", service.getName()));

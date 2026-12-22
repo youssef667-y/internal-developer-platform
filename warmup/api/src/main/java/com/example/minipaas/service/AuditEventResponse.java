@@ -7,10 +7,10 @@ import java.util.UUID;
 
 public record AuditEventResponse(
 		UUID id, Instant occurredAt, String actor, String action, UUID serviceId, UUID applicationId, UUID addonId,
-		Map<String, Object> details) {
+		UUID siteId, Map<String, Object> details) {
 
 	static AuditEventResponse from(AuditEvent event) {
 		return new AuditEventResponse(event.getId(), event.getOccurredAt(), event.getActor(), event.getAction(),
-				event.getServiceId(), event.getApplicationId(), event.getAddonId(), event.getDetails());
+				event.getServiceId(), event.getApplicationId(), event.getAddonId(), event.getSiteId(), event.getDetails());
 	}
 }

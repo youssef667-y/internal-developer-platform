@@ -33,6 +33,7 @@ import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTags
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTargetGroupsRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTargetGroupsResponse;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.HostHeaderConditionConfig;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.HttpHeaderConditionConfig;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyRuleRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyTargetGroupAttributesRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyTargetGroupRequest;
@@ -101,16 +102,25 @@ class AlbRouterTest {
 		verify(elb).modifyTargetGroupAttributes(any(ModifyTargetGroupAttributesRequest.class));
 
 		ArgumentCaptor<CreateRuleRequest> rule = ArgumentCaptor.forClass(CreateRuleRequest.class);
-		verify(elb).createRule(rule.capture());
-		assertThat(rule.getValue().priority()).as("lowest free priority").isEqualTo(2);
-		assertThat(rule.getValue().conditions().get(0).hostHeaderConfig().values()).containsExactly(HOST);
-		assertThat(rule.getValue().actions().get(0).targetGroupArn()).isEqualTo(TARGET_GROUP_ARN);
+		verify(elb, times(2)).createRule(rule.capture());
+		CreateRuleRequest byHost = rule.getAllValues().get(0);
+		assertThat(byHost.priority()).as("lowest free priority").isEqualTo(2);
+		assertThat(byHost.conditions().get(0).hostHeaderConfig().values()).containsExactly(HOST);
+		assertThat(byHost.actions().get(0).targetGroupArn()).isEqualTo(TARGET_GROUP_ARN);
+		CreateRuleRequest byHeader = rule.getAllValues().get(1);
+		assertThat(byHeader.conditions().get(0).httpHeaderConfig().httpHeaderName())
+				.as("static sites reach the service through CloudFront with this header (ADR 0024)")
+				.isEqualTo("X-Paas-Service-Host");
+		assertThat(byHeader.conditions().get(0).httpHeaderConfig().values()).containsExactly(HOST);
+		assertThat(byHeader.actions().get(0).targetGroupArn()).isEqualTo(TARGET_GROUP_ARN);
+		assertThat(byHeader.tags()).extracting(Tag::key).contains("managed-by", "tenant", "service");
 	}
 
 	@Test
 	void reusesExistingTargetGroupAndRule() {
 		targetGroupExists("/health");
-		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(rules(ruleFor(HOST, TARGET_GROUP_ARN)));
+		when(elb.describeRules(any(DescribeRulesRequest.class)))
+				.thenReturn(rules(ruleFor(HOST, TARGET_GROUP_ARN), headerRuleFor(HOST, TARGET_GROUP_ARN)));
 
 		RoutingRef routing = router.ensure(spec);
 
@@ -124,7 +134,8 @@ class AlbRouterTest {
 	@Test
 	void updatesHealthCheckPathAndRepairsTheForwardTarget() {
 		targetGroupExists("/old");
-		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(rules(ruleFor(HOST, "arn:somewhere-else")));
+		when(elb.describeRules(any(DescribeRulesRequest.class)))
+				.thenReturn(rules(ruleFor(HOST, "arn:somewhere-else"), headerRuleFor(HOST, TARGET_GROUP_ARN)));
 
 		router.ensure(spec);
 
@@ -133,7 +144,9 @@ class AlbRouterTest {
 		assertThat(targetGroup.getValue().healthCheckPath()).isEqualTo("/health");
 		ArgumentCaptor<ModifyRuleRequest> rule = ArgumentCaptor.forClass(ModifyRuleRequest.class);
 		verify(elb).modifyRule(rule.capture());
+		assertThat(rule.getValue().ruleArn()).isEqualTo(RULE_ARN);
 		assertThat(rule.getValue().actions().get(0).targetGroupArn()).isEqualTo(TARGET_GROUP_ARN);
+		verify(elb, never()).createRule(any(CreateRuleRequest.class));
 	}
 
 	@Test
@@ -145,7 +158,7 @@ class AlbRouterTest {
 				.thenReturn(CreateRuleResponse.builder().rules(Rule.builder().ruleArn(RULE_ARN).build()).build());
 
 		assertThat(router.ensure(spec).listenerRuleArn()).isEqualTo(RULE_ARN);
-		verify(elb, times(2)).createRule(any(CreateRuleRequest.class));
+		verify(elb, times(3)).createRule(any(CreateRuleRequest.class));
 	}
 
 	@Test
@@ -162,10 +175,12 @@ class AlbRouterTest {
 	@Test
 	void deletesRuleThenTargetGroup() {
 		targetGroupExists("/health");
-		when(elb.describeRules(any(DescribeRulesRequest.class))).thenReturn(rules(ruleFor(HOST, TARGET_GROUP_ARN)));
+		when(elb.describeRules(any(DescribeRulesRequest.class)))
+				.thenReturn(rules(ruleFor(HOST, TARGET_GROUP_ARN), headerRuleFor(HOST, TARGET_GROUP_ARN)));
 
 		assertThat(router.delete(spec)).isTrue();
 
+		verify(elb).deleteRule(DeleteRuleRequest.builder().ruleArn(RULE_ARN + "-header").build());
 		verify(elb).deleteRule(DeleteRuleRequest.builder().ruleArn(RULE_ARN).build());
 		verify(elb).deleteTargetGroup(DeleteTargetGroupRequest.builder().targetGroupArn(TARGET_GROUP_ARN).build());
 	}
@@ -201,6 +216,21 @@ class AlbRouterTest {
 				.conditions(RuleCondition.builder()
 						.field("host-header")
 						.hostHeaderConfig(HostHeaderConditionConfig.builder().values(host).build())
+						.build())
+				.actions(Action.builder().type(ActionTypeEnum.FORWARD).targetGroupArn(targetGroupArn).build())
+				.build();
+	}
+
+	private static Rule headerRuleFor(String host, String targetGroupArn) {
+		return Rule.builder()
+				.ruleArn(RULE_ARN + "-header")
+				.priority("5")
+				.conditions(RuleCondition.builder()
+						.field("http-header")
+						.httpHeaderConfig(HttpHeaderConditionConfig.builder()
+								.httpHeaderName("X-Paas-Service-Host")
+								.values(host)
+								.build())
 						.build())
 				.actions(Action.builder().type(ActionTypeEnum.FORWARD).targetGroupArn(targetGroupArn).build())
 				.build();

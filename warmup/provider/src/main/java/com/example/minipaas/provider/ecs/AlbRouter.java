@@ -4,11 +4,13 @@ import com.example.minipaas.provider.ProviderFailure;
 import com.example.minipaas.provider.ProviderOperation;
 import com.example.minipaas.provider.RoutingRef;
 import com.example.minipaas.provider.ServiceSpec;
+import com.example.minipaas.provider.site.SiteProvider;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import software.amazon.awssdk.services.elasticloadbalancingv2.ElasticLoadBalancingV2Client;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.Action;
@@ -22,6 +24,7 @@ import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeRule
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTagsRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.DescribeTargetGroupsRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.HostHeaderConditionConfig;
+import software.amazon.awssdk.services.elasticloadbalancingv2.model.HttpHeaderConditionConfig;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.Matcher;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyRuleRequest;
 import software.amazon.awssdk.services.elasticloadbalancingv2.model.ModifyTargetGroupAttributesRequest;
@@ -39,11 +42,17 @@ import software.amazon.awssdk.services.elasticloadbalancingv2.model.TargetTypeEn
 
 /**
  * Routes each service through the shared ALB: one target group (IP targets, filled by ECS) and
- * one listener rule matching the host {@code {name}-{tenantShort}.{baseDomain}}.
+ * two listener rules forwarding to it:
+ * <ul>
+ *   <li>the host {@code {name}-{tenantShort}.{baseDomain}}, for browsers and clients;</li>
+ *   <li>the header {@link SiteProvider#SERVICE_HOST_HEADER} with that host as its value, for the
+ *       {@code /api/*} requests of a static site (ADR 0024): CloudFront reaches the ALB by the
+ *       ALB's own name and cannot set the Host header, but it can add a header.</li>
+ * </ul>
  *
  * <p>Target groups are found by a deterministic name derived from the service id, because their
- * names are limited to 32 characters. Listener rules are found by their host header. Both carry
- * ownership tags, checked before anything is changed or deleted.
+ * names are limited to 32 characters. Listener rules are found by their condition's value. All of
+ * them carry ownership tags, checked before anything is changed or deleted.
  */
 class AlbRouter {
 
@@ -72,7 +81,8 @@ class AlbRouter {
 	RoutingRef ensure(ServiceSpec spec) {
 		ProviderOperation operation = ProviderOperation.ENSURE_ROUTING;
 		String targetGroupArn = ensureTargetGroup(spec, operation);
-		String ruleArn = ensureRule(spec, targetGroupArn, operation);
+		String ruleArn = ensureRule(spec, targetGroupArn, operation, byHost(host(spec)));
+		ensureRule(spec, targetGroupArn, operation, byHeader(host(spec)));
 		return new RoutingRef(targetGroupArn, ruleArn, spec.serviceId(), "http://" + host(spec));
 	}
 
@@ -84,10 +94,12 @@ class AlbRouter {
 	 */
 	boolean delete(ServiceSpec spec) {
 		ProviderOperation operation = ProviderOperation.DELETE_SERVICE;
-		Optional<Rule> rule = findRule(host(spec));
-		if (rule.isPresent()) {
-			requireOwnedBy(spec, rule.get().ruleArn(), operation, "Listener rule for " + host(spec));
-			elb.deleteRule(DeleteRuleRequest.builder().ruleArn(rule.get().ruleArn()).build());
+		for (Match match : List.of(byHeader(host(spec)), byHost(host(spec)))) {
+			Optional<Rule> rule = findRule(match);
+			if (rule.isPresent()) {
+				requireOwnedBy(spec, rule.get().ruleArn(), operation, "Listener rule for " + match.description());
+				elb.deleteRule(DeleteRuleRequest.builder().ruleArn(rule.get().ruleArn()).build());
+			}
 		}
 		Optional<TargetGroup> targetGroup = findTargetGroup(targetGroupName(spec));
 		if (targetGroup.isPresent()) {
@@ -146,12 +158,11 @@ class AlbRouter {
 		return targetGroup.targetGroupArn();
 	}
 
-	private String ensureRule(ServiceSpec spec, String targetGroupArn, ProviderOperation operation) {
-		String host = host(spec);
-		Optional<Rule> existing = findRule(host);
+	private String ensureRule(ServiceSpec spec, String targetGroupArn, ProviderOperation operation, Match match) {
+		Optional<Rule> existing = findRule(match);
 		if (existing.isPresent()) {
 			Rule rule = existing.get();
-			requireOwnedBy(spec, rule.ruleArn(), operation, "Listener rule for " + host);
+			requireOwnedBy(spec, rule.ruleArn(), operation, "Listener rule for " + match.description());
 			if (!targetGroupArn.equals(forwardTarget(rule))) {
 				elb.modifyRule(ModifyRuleRequest.builder()
 						.ruleArn(rule.ruleArn())
@@ -169,10 +180,7 @@ class AlbRouter {
 				return elb.createRule(CreateRuleRequest.builder()
 								.listenerArn(settings.listenerArn())
 								.priority(priority)
-								.conditions(RuleCondition.builder()
-										.field("host-header")
-										.hostHeaderConfig(HostHeaderConditionConfig.builder().values(host).build())
-										.build())
+								.conditions(match.condition())
 								.actions(forwardTo(targetGroupArn))
 								.tags(ownerTags(spec))
 								.build())
@@ -197,10 +205,38 @@ class AlbRouter {
 		}
 	}
 
-	private Optional<Rule> findRule(String host) {
+	private Optional<Rule> findRule(Match match) {
 		return listRules().stream()
-				.filter(rule -> rule.conditions().stream().anyMatch(condition -> hostValues(condition).contains(host)))
+				.filter(rule -> rule.conditions().stream().anyMatch(match.test()))
 				.findFirst();
+	}
+
+	private static Match byHost(String host) {
+		return new Match("host " + host,
+				RuleCondition.builder()
+						.field("host-header")
+						.hostHeaderConfig(HostHeaderConditionConfig.builder().values(host).build())
+						.build(),
+				condition -> hostValues(condition).contains(host));
+	}
+
+	private static Match byHeader(String host) {
+		return new Match(SiteProvider.SERVICE_HOST_HEADER + ": " + host,
+				RuleCondition.builder()
+						.field("http-header")
+						.httpHeaderConfig(HttpHeaderConditionConfig.builder()
+								.httpHeaderName(SiteProvider.SERVICE_HOST_HEADER)
+								.values(host)
+								.build())
+						.build(),
+				condition -> "http-header".equals(condition.field())
+						&& condition.httpHeaderConfig() != null
+						&& SiteProvider.SERVICE_HOST_HEADER.equalsIgnoreCase(condition.httpHeaderConfig().httpHeaderName())
+						&& condition.httpHeaderConfig().values().contains(host));
+	}
+
+	/** How one of a service's listener rules is recognised, and the condition it is created with. */
+	private record Match(String description, RuleCondition condition, Predicate<RuleCondition> test) {
 	}
 
 	private List<Rule> listRules() {

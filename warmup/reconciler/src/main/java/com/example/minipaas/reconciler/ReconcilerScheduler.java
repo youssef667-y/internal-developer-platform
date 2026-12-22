@@ -18,10 +18,12 @@ class ReconcilerScheduler {
 
 	private final ReconcilerEngine engine;
 	private final AddonReconcilerEngine addons;
+	private final SiteReconcilerEngine sites;
 
-	ReconcilerScheduler(ReconcilerEngine engine, AddonReconcilerEngine addons) {
+	ReconcilerScheduler(ReconcilerEngine engine, AddonReconcilerEngine addons, SiteReconcilerEngine sites) {
 		this.engine = engine;
 		this.addons = addons;
+		this.sites = sites;
 	}
 
 	@Scheduled(
@@ -31,6 +33,10 @@ class ReconcilerScheduler {
 		// Add-ons first: a database that just became available lets its services move this pass.
 		addons.reconcilePending();
 		engine.reconcilePending();
+		// Sites after services: a site's API host is known once its service is routed.
+		sites.reconcilePending();
+		// Applications are finished once their sites are gone too.
+		addons.finishDeletedApplications();
 	}
 
 	@Scheduled(
@@ -39,5 +45,6 @@ class ReconcilerScheduler {
 	void resync() {
 		addons.resyncAll();
 		engine.resyncAll();
+		sites.resyncAll();
 	}
 }

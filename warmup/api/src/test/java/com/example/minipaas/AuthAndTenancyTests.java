@@ -202,6 +202,41 @@ class AuthAndTenancyTests {
 	// --- Grafana access ----------------------------------------------------------------------
 
 	@Test
+	void staticSitesBelongToOneTeamAndDeletingThemIsForAdmins() throws Exception {
+		String tenant = "sites" + System.nanoTime();
+		String viewer = TestTokens.accessToken("vera", "tenant-" + tenant, "viewer");
+		String developer = TestTokens.accessToken("dev", "tenant-" + tenant, "developer");
+		String admin = TestTokens.accessToken("ada", "tenant-" + tenant, "admin");
+		String outsider = TestTokens.accessToken("eve", "tenant-other" + System.nanoTime(), "admin");
+		String app = json(call(HttpMethod.POST, "/applications", developer, "{\"name\":\"shop\"}")).get("id").asText();
+
+		assertThat(upload("/applications/" + app + "/sites", viewer).getStatusCode().value()).isEqualTo(403);
+		assertThat(upload("/applications/" + app + "/sites", outsider).getStatusCode().value())
+				.as("another team's application does not exist for them").isEqualTo(404);
+		ResponseEntity<String> created = upload("/applications/" + app + "/sites", developer);
+		assertThat(created.getStatusCode().value()).as(created.getBody()).isEqualTo(202);
+		String site = objectMapper.readTree(created.getBody()).get("id").asText();
+		assertThat(jdbcTemplate.queryForObject("select tenant_id from sites where id = ?::uuid", UUID.class, site))
+				.isEqualTo(jdbcTemplate.queryForObject("select id from tenants where name = ?", UUID.class, tenant));
+
+		assertThat(call(HttpMethod.GET, "/sites/" + site, viewer, null).getStatusCode().value()).isEqualTo(200);
+		for (ResponseEntity<String> response : List.of(
+				call(HttpMethod.GET, "/sites/" + site, outsider, null),
+				upload("/sites/" + site + "/revisions", outsider),
+				call(HttpMethod.POST, "/sites/" + site + "/rollback", outsider, "{\"revision\":1}"),
+				call(HttpMethod.DELETE, "/sites/" + site + "?confirm=www", outsider, null))) {
+			assertThat(response.getStatusCode().value()).as(response.getBody()).isEqualTo(404);
+		}
+		assertThat(upload("/sites/" + site + "/revisions", viewer).getStatusCode().value()).isEqualTo(403);
+		assertThat(upload("/sites/" + site + "/revisions", developer).getStatusCode().value()).isEqualTo(202);
+		assertThat(call(HttpMethod.DELETE, "/sites/" + site + "?confirm=www", developer, null).getStatusCode().value())
+				.isEqualTo(403);
+		assertThat(call(HttpMethod.DELETE, "/sites/" + site + "?confirm=www", admin, null).getStatusCode().value())
+				.isEqualTo(202);
+		jdbcTemplate.update("update sites set status = 'DELETED' where id = ?::uuid", site);
+	}
+
+	@Test
 	void membersGetGrafanaAccessToTheirOwnTeamOnly() throws Exception {
 		FakeDashboardProvider fake = (FakeDashboardProvider) dashboardProvider;
 		String tenant = "graf" + System.nanoTime();
@@ -233,6 +268,30 @@ class AuthAndTenancyTests {
 			headers.set("Content-Type", "application/json");
 		}
 		return restTemplate.exchange("http://localhost:" + port + path, method, new HttpEntity<>(body, headers),
+				String.class);
+	}
+
+	private ResponseEntity<String> upload(String path, String token) {
+		java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+		try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(bytes)) {
+			zip.putNextEntry(new java.util.zip.ZipEntry("index.html"));
+			zip.write("<html></html>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+			zip.closeEntry();
+		} catch (java.io.IOException impossible) {
+			throw new IllegalStateException(impossible);
+		}
+		org.springframework.util.LinkedMultiValueMap<String, Object> body = new org.springframework.util.LinkedMultiValueMap<>();
+		body.add("name", "www");
+		body.add("archive", new org.springframework.core.io.ByteArrayResource(bytes.toByteArray()) {
+			@Override
+			public String getFilename() {
+				return "build.zip";
+			}
+		});
+		HttpHeaders headers = new HttpHeaders();
+		headers.setBearerAuth(token);
+		headers.setContentType(org.springframework.http.MediaType.MULTIPART_FORM_DATA);
+		return restTemplate.exchange("http://localhost:" + port + path, HttpMethod.POST, new HttpEntity<>(body, headers),
 				String.class);
 	}
 
