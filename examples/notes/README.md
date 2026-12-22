@@ -21,7 +21,7 @@ final snapshot.* It is not part of the platform; it is what a team would deploy 
 ## Build and run locally
 
 ```powershell
-..\..\warmup\gradlew.bat -p . test bootJar
+.\gradlew.bat test bootJar
 $env:DATABASE_URL = "postgresql://mini_paas:mini_paas_dev@127.0.0.1:5433/notes?sslmode=disable"
 $env:SERVER_PORT = "8092"; java -jar build\libs\notes.jar
 ```
@@ -29,8 +29,15 @@ $env:SERVER_PORT = "8092"; java -jar build\libs\notes.jar
 ## On the platform
 
 ```powershell
-docker build -t "<platform ECR repository>:notes-1.0.0" .
+docker build -t "<platform ECR repository>:notes-1.0.0" .     # builds the jar inside the image
 docker push "<platform ECR repository>:notes-1.0.0"
+```
+
+On a slow uplink, build it inside AWS instead (`image_builder_enabled = true`, see
+[infra/README.md](../../infra/README.md#building-images-in-aws)):
+
+```bash
+scripts/build-in-aws.sh examples/notes "<platform ECR repository>" notes-1.0.0
 ```
 
 Then, in an application with a PostgreSQL add-on `db`: a service `notes` with that image, port

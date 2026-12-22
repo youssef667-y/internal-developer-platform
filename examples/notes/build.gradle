@@ -1,6 +1,6 @@
 // A tenant application for the Phase 3 acceptance test: it keeps notes in the PostgreSQL add-on it
-// needs, migrating its own schema at startup (ADR 0022). Built with the control plane's wrapper:
-//   ..\..\warmup\gradlew.bat -p . bootJar
+// needs, migrating its own schema at startup (ADR 0022). Build it with its wrapper:
+//   gradlew.bat bootJar     (or: docker build -t notes .)
 plugins {
 	id 'java'
 	id 'org.springframework.boot' version '3.4.5'
