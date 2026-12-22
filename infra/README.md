@@ -137,8 +137,11 @@ Off by default: until `control_plane_image_tag` is set, the control plane runs o
 | --- | --- |
 | `rds` | PostgreSQL 16 (`db.t4g.micro`, 20 GB gp3, encrypted, TLS only, private). RDS creates and rotates the master password in Secrets Manager; it never appears in Terraform or the task definition. Deletion protection on, final snapshot always taken. |
 | `control-plane` | ECS Fargate service (0.5 vCPU, 1 GB) running the control-plane image with the `control-plane` IAM role from the `iam` module, a read-only root filesystem and a non-root user. API on 8080 behind the ALB; actuator (health, Prometheus) on 9090, which no listener forwards. ECS circuit breaker with automatic rollback. |
-| `frontend` | Private S3 bucket and a CloudFront distribution: `/` serves the UI, `/api/*` goes to the ALB with a secret origin header and the `/api` prefix stripped. The control plane's listener rule matches only that header, so the API is not reachable on the ALB directly. `config.json` (Cognito, Grafana URL) is written by Terraform. |
-| `github-oidc` | A second role, `<name>-github-deploy`, that only jobs in the GitHub environment `production` can assume, allowed to push this image, register task definitions, update this one service, upload the UI and invalidate CloudFront. |
+| `frontend` | The CloudFront distribution in front of the platform, for HTTPS: `/api/*` goes to the control plane with the `/api` prefix stripped, everything else to the UI service. Both origins are the ALB, each with its own secret origin header value; the two listener rules match only those, so neither service is reachable on the ALB directly. |
+| `ui` | The platform's UI ([ADR 0023](../docs/adr/0023-platform-ui-on-ecs.md)): ECS Fargate service (0.25 vCPU, 0.5 GB) running unprivileged nginx with a read-only root filesystem. `config.json` (Cognito, Grafana URL) is rendered from the task's environment at startup. |
+| `sites` | What tenants' static sites share ([ADR 0024](../docs/adr/0024-static-sites.md)): a private bucket for their builds, read through an origin access control, and two CloudFront Functions (SPA routing, `/api` prefix). The distributions themselves are created by the control plane. |
+| `image-builder` | Optional (`image_builder_enabled`): a CodeBuild project that builds and pushes images inside AWS. See [Building images in AWS](#building-images-in-aws). |
+| `github-oidc` | A second role, `<name>-github-deploy`, that only jobs in the GitHub environment `production` can assume, allowed to push the two images, register task definitions and update those two services. |
 
 CloudFront's URL is added to the Cognito app client's callback and sign-out URLs automatically.
 
@@ -162,21 +165,15 @@ terraform apply -var "control_plane_image_tag=$tag"   # or set it in terraform.t
 
 A later `control_plane_image_tag` only registers a new task definition: the service's task definition is left to CD (`ignore_changes`), so that Terraform and CD never fight over it. Without CD, roll it out the way `cd.yml` does: `aws ecs update-service --cluster <cluster> --service <name>-control-plane --task-definition <name>-control-plane`.
 
-Then publish the UI once (CD does it afterwards) and add users as described in [Users and teams](#users-and-teams-cognito):
-
-```powershell
-cd ..\..\..\ui; npm ci; npm run build
-aws s3 sync dist "s3://$(terraform -chdir=..\infra\environments\dev output -raw ui_bucket_name)" --exclude config.json
-terraform -chdir=..\infra\environments\dev output ui_url
-```
+The UI is an image too ([ADR 0023](../docs/adr/0023-platform-ui-on-ecs.md)): build and push it to `ui_ecr_repository_url` the same way (`docker build ..\..\..\ui`), then pass its tag as `-var ui_image_tag=...` (it defaults to the control plane's tag). Then add users as described in [Users and teams](#users-and-teams-cognito); the platform is at `terraform output ui_url`.
 
 Flyway creates the schema when the control plane first starts. Its logs are in the log group `terraform output control_plane_log_group_name`.
 
 ### Continuous deployment
 
-`.github/workflows/cd.yml` runs after CI succeeds on `main`, or by hand. Its first job builds the image, scans it with Trivy (fixable HIGH and CRITICAL findings fail it) and builds the UI, without any AWS access. The second job runs in the GitHub environment `production`: give that environment required reviewers and nothing is deployed until someone approves. It then pushes the image tagged with the commit, registers a new revision of the task definition with only the image changed, waits for the service to be stable (failing if the circuit breaker rolled back), uploads the UI and invalidates `index.html`.
+`.github/workflows/cd.yml` runs after CI succeeds on `main`, or by hand. Its first job builds the control plane and UI images and scans both with Trivy (fixable HIGH and CRITICAL findings fail it), without any AWS access. The second job runs in the GitHub environment `production`: give that environment required reviewers and nothing is deployed until someone approves. For each service it then pushes the image tagged with the commit, registers a new revision of the task definition with only the image changed, and waits for the service to be stable (failing if the circuit breaker rolled back): the control plane first, then the UI.
 
-Repository variables it needs, all from `terraform output`: `AWS_DEPLOY_ROLE_ARN` (`github_deploy_role_arn`), `CONTROL_PLANE_ECR_REPOSITORY`, `ECS_CLUSTER` (`ecs_cluster_name`), `CONTROL_PLANE_SERVICE`, `CONTROL_PLANE_TASK_FAMILY`, `UI_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`. Also set `CONTROL_PLANE_IMAGE_TAG` to the tag in `terraform.tfvars`, so the CI plan matches.
+Repository variables it needs, all from `terraform output`: `AWS_DEPLOY_ROLE_ARN` (`github_deploy_role_arn`), `ECS_CLUSTER` (`ecs_cluster_name`), `CONTROL_PLANE_ECR_REPOSITORY`, `CONTROL_PLANE_SERVICE`, `CONTROL_PLANE_TASK_FAMILY`, `UI_ECR_REPOSITORY`, `UI_SERVICE`, `UI_TASK_FAMILY` and `UI_URL`. Also set `CONTROL_PLANE_IMAGE_TAG` to the tag in `terraform.tfvars`, so the CI plan matches.
 
 Terraform owns the task definition's settings and CD owns its image: the service ignores task definition changes made by Terraform, and the next CD run carries them out, because it starts from the latest revision. To roll a change out by hand instead, point the service at the family's latest revision:
 
@@ -186,7 +183,20 @@ aws ecs update-service --cluster (terraform output -raw ecs_cluster_name) `
   --task-definition (terraform output -raw control_plane_task_family)
 ```
 
-With `cloudfront_enabled = false`, leave `UI_BUCKET` and `CLOUDFRONT_DISTRIBUTION_ID` unset; CD then skips the UI.
+With `cloudfront_enabled = false` there is no UI service: leave `UI_SERVICE` unset and CD skips the UI.
+
+### Building images in AWS
+
+Pushing images from a workstation needs a fast, stable uplink: the control plane image is about 300 MB. With `-var image_builder_enabled=true`, Terraform adds a CodeBuild project that builds inside AWS instead: the script zips the build context (without `build/`, `node_modules/`, `.git/` and `.env*` files), uploads it to a bucket that forgets it after a day, and the project builds it with Docker and pushes it to one of the platform's repositories. Keep the variable on every later `apply`, or Terraform removes the project.
+
+```bash
+cd infra/environments/dev
+bash ../../../scripts/build-in-aws.sh ../../../warmup "$(terraform output -raw control_plane_ecr_repository_url)" "$(git rev-parse --short HEAD)"
+bash ../../../scripts/build-in-aws.sh ../../../ui "$(terraform output -raw ui_ecr_repository_url)" "$(git rev-parse --short HEAD)"
+bash ../../../scripts/build-in-aws.sh ../../../examples/notes "$(terraform output -raw ecr_repository_url)" notes-1.0.0
+```
+
+The project may push only to the platform's three repositories. A build takes about 3 minutes and costs about $0.01 a minute (`BUILD_GENERAL1_MEDIUM`).
 
 ### Teardown
 
@@ -197,10 +207,10 @@ terraform apply -var "control_plane_image_tag=$tag" -var "database_deletion_prot
 terraform destroy -var "control_plane_image_tag=$tag" -var "database_deletion_protection=false"
 ```
 
-Empty the two ECR repositories first, untagged manifests included (builds push attestations without tags), or `destroy` stops at them:
+Delete every application first and wait until they are `DELETED` (see [Add-on databases](#add-on-databases-phase-3) and [Static sites](#static-sites-phase-3)): Terraform does not know about the databases and distributions the control plane created. Then empty the ECR repositories, untagged manifests included (builds push attestations without tags), or `destroy` stops at them:
 
 ```powershell
-foreach ($repo in "mini-paas-dev-control-plane", "mini-paas-dev-tenant-services") {
+foreach ($repo in "mini-paas-dev-control-plane", "mini-paas-dev-ui", "mini-paas-dev-tenant-services") {
   aws ecr list-images --repository-name $repo --query 'imageIds[*]' --output json | Out-File -Encoding ascii ids.json
   aws ecr batch-delete-image --repository-name $repo --image-ids file://ids.json   # fails harmlessly when empty
 }
@@ -214,10 +224,12 @@ Each teardown keeps a final snapshot named `<name>-final-<creation time of the i
 | --- | --- |
 | RDS `db.t4g.micro` single-AZ + 20 GB gp3 | $15 |
 | Fargate task, 0.5 vCPU / 1 GB, always on | $17 |
-| Public IPv4 address of the task | $4 |
+| UI task, 0.25 vCPU / 0.5 GB, always on ([ADR 0023](../docs/adr/0023-platform-ui-on-ecs.md)) | $9 |
+| Public IPv4 addresses of the two tasks | $7 |
 | Secrets Manager (database secret) | $0.40 |
 | CloudFront, S3, ECR, CloudWatch Logs at demo traffic | under $1 (CloudFront free tier) |
-| **Total, on top of the Phase 1 foundation** | **about $37** |
+| CodeBuild image builder, when used | about $0.01 per build minute |
+| **Total, on top of the Phase 1 foundation** | **about $50** |
 
 Multi-AZ RDS, a second task or a NAT gateway each roughly double their line. Stopping the service (`desired_count = 0`) leaves about $20, mostly the database.
 
@@ -232,6 +244,18 @@ Terraform creates only the free part: the DB subnet group `<name>-addons` and th
 | Its final snapshot, after deletion | storage per GB-month, until deleted by hand |
 
 A team can have at most 2 (`PLATFORM_ADDONS_MAX_PER_TENANT`). The control plane may create instances and security groups only with the tag `managed-by=paas`, change or delete only what it tagged, and read the value only of the add-on credentials it generated. `terraform destroy` does not know about add-on databases: delete the applications first and wait until they are `DELETED` (or, by hand, turn deletion protection off, delete the instances, then their two security groups), then destroy. Otherwise the subnet group and the VPC cannot be deleted while those still use them.
+
+### Static sites (Phase 3)
+
+Terraform creates the shared part ([ADR 0024](../docs/adr/0024-static-sites.md)): the builds bucket, its origin access control and two CloudFront Functions. Each site's CloudFront distribution is created by the control plane when a team adds the site, and deleted with it.
+
+| Item | About |
+| --- | --- |
+| A site's distribution | nothing while idle; requests and transfer within the CloudFront free tier at demo traffic |
+| Each deploy or rollback | one invalidation (`/*`); the first 1,000 paths a month are free |
+| Builds | S3 storage, cents a month; every build of a site is kept until the site is deleted |
+
+A team can have at most 3 (`PLATFORM_SITES_MAX_PER_TENANT`). The control plane may write only under `sites/` in the bucket, create distributions only tagged `managed-by=paas`, and touch only those: the platform's own distribution is tagged `managed-by=terraform`. `terraform destroy` does not know about site distributions: delete the sites (or their applications) first and wait until they are `DELETED`. The builds bucket is emptied by `destroy` itself.
 
 ## Cost and network tradeoff
 

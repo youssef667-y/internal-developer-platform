@@ -30,13 +30,16 @@ The core is a **Spring Boot control plane built around a reconciliation loop** (
 flowchart LR
     user["Team member<br/>(browser)"] -->|HTTPS| cf["CloudFront"]
     user -.->|sign in, PKCE| cognito["Cognito<br/>roles + tenant groups"]
-    cf -->|"/"| s3[("S3<br/>React UI")]
-    cf -->|"/api/*<br/>+ origin secret"| alb
+    cf -->|"/ and /api/*<br/>+ origin secrets"| alb
+    visitor["Site visitor"] -->|HTTPS| sitecf["CloudFront<br/>one per static site"]
+    sitecf -->|"/"| s3[("S3<br/>site builds")]
+    sitecf -->|"/api/*<br/>+ service header"| alb
 
     subgraph aws["AWS account (eu-north-1)"]
         alb["Shared ALB"]
         subgraph ecs["ECS Fargate cluster"]
             cp["Control plane<br/>api · reconciler · providers"]
+            ui["Platform UI<br/>nginx"]
             svc1["paas-…-shop-api<br/>tasks"]
             svc2["paas-…-web<br/>tasks"]
         end
@@ -44,6 +47,7 @@ flowchart LR
         sm["Secrets Manager<br/>tenant secrets"]
         cwl["CloudWatch Logs"]
         alb -->|"rule: origin header"| cp
+        alb -->|"rule: UI origin header"| ui
         alb -->|"host-header rules"| svc1
         alb --> svc2
         cp <--> rds
@@ -73,7 +77,7 @@ flowchart LR
   - Everything it creates is tagged `managed-by=paas`, `tenant` and `service`. Ownership is checked in code before anything is changed, and IAM enforces the same rule.
 - **Control plane on AWS** ([ADR 0020](docs/adr/0020-control-plane-on-aws-and-gated-cd.md)):
   - a Fargate service in the same cluster, with RDS PostgreSQL;
-  - the UI on S3 behind CloudFront, which also proxies `/api/*`;
+  - the platform's UI as an nginx container on ECS ([ADR 0023](docs/adr/0023-platform-ui-on-ecs.md)), behind CloudFront, which also proxies `/api/*`;
   - CD through GitHub Actions, with an approval gate enforced by IAM.
 - **Platform infrastructure** is Terraform in [`infra/`](infra/):
   - VPC with public subnets and no NAT ([ADR 0006](docs/adr/0006-public-subnets-without-nat.md)), ALB, cluster, ECR;
@@ -97,6 +101,7 @@ All of it through the UI ([`ui/`](ui/)) or the REST API (OpenAPI at `/swagger-ui
 | **Environment variables and secrets** | Variables live in the revision. Secret values go straight to Secrets Manager, pinned by version, and are never stored in PostgreSQL or shown again ([ADR 0017](docs/adr/0017-secrets-in-secrets-manager.md)). Each change is a deployment. |
 | **Roll back** | One click to the previous good revision, or to any listed revision; rolling back twice undoes the first rollback. It brings back the previous image and configuration, not the previous data ([ADR 0022](docs/adr/0022-migrations-at-application-startup.md)). |
 | **Applications and databases** *(Phase 3)* | Group services into an application and add a managed PostgreSQL database. A service declares what it needs; it waits until the database is available, then receives `DATABASE_URL` as a secret and a network path to it. The application is Ready only when every part is. Deleting goes in reverse order and keeps a final snapshot of every database; a lost database is reported, never recreated empty ([ADR 0021](docs/adr/0021-applications-and-the-postgres-add-on.md), [runbook](docs/runbooks/applications-and-addons.md)). |
+| **Static sites** *(Phase 3)* | Upload a frontend's build as a zip; it is checked (paths, size, `index.html`), stored as an immutable build and served over HTTPS by the site's own CloudFront distribution. `/api/*` on the site goes to one of the application's services, so there is no CORS. A new build or a rollback switches the served build in one change and clears the cache ([ADR 0024](docs/adr/0024-static-sites.md), [example](examples/notes-web/)). |
 | **Logs** | Container output from CloudWatch Logs, filtered by time and pattern. |
 | **Metrics** | Opens the service's own Grafana dashboard, in a folder only the team can see ([ADR 0019](docs/adr/0019-observability-and-tenant-dashboards.md)). |
 | **Activity** | An append-only audit log: who changed what, and what the reconciler concluded. |
@@ -287,8 +292,9 @@ The reconciler's resources are unknown to Terraform, so a cluster that still has
 | Running | Monthly, always on (eu-north-1) |
 | --- | --- |
 | Phase 1 foundation: ALB, a couple of 0.25 vCPU tenant tasks, public IPv4 addresses | about $25 |
-| Phase 2 control plane: RDS `db.t4g.micro`, a 0.5 vCPU / 1 GB Fargate task, its IPv4 address, the database secret, CloudFront and S3 at demo traffic | about $37 more ([breakdown](infra/README.md#monthly-cost-of-the-always-on-additions-eu-north-1-on-demand)) |
+| Phase 2 control plane: RDS `db.t4g.micro`, a 0.5 vCPU / 1 GB Fargate task, the 0.25 vCPU / 0.5 GB UI task, their IPv4 addresses, the database secret, CloudFront at demo traffic | about $50 more ([breakdown](infra/README.md#monthly-cost-of-the-always-on-additions-eu-north-1-on-demand)) |
 | Each PostgreSQL add-on (Phase 3): RDS `db.t4g.micro`, 20 GB gp3, its secret; only while a team has one, at most 2 per team | about $15 each, plus snapshot storage for deleted ones |
+| Each static site (Phase 3): a CloudFront distribution, its builds in S3, one invalidation per deploy; at most 3 per team | cents at demo traffic (CloudFront free tier) |
 | Cognito (free tier), Secrets Manager per tenant secret ($0.40) | small |
 
 The sandbox is destroyed after each session, so real spending stays at a few dollars. A budget alarm is created with the infrastructure. Main levers: no NAT gateway, Single-AZ RDS, one control plane task, and the control plane switch off by default (`control_plane_image_tag` unset). The monitoring stack runs locally in Docker.
@@ -344,6 +350,8 @@ The full analysis, STRIDE by trust boundary, with the test that proves each miti
 | [0020](docs/adr/0020-control-plane-on-aws-and-gated-cd.md) | Control plane on ECS with RDS, UI on CloudFront, gated CD |
 | [0021](docs/adr/0021-applications-and-the-postgres-add-on.md) | Applications, the Postgres add-on, one RDS instance per add-on |
 | [0022](docs/adr/0022-migrations-at-application-startup.md) | Schema migrations at application startup, and what a rollback cannot undo |
+| [0023](docs/adr/0023-platform-ui-on-ecs.md) | The platform's own UI runs on ECS, behind the same CloudFront distribution |
+| [0024](docs/adr/0024-static-sites.md) | Static sites: one CloudFront distribution per site, builds in one shared bucket |
 
 Numbers 0007 and 0011–0013 are unused: the spec reserved them for monitoring, now covered by 0019, and for Phase 3 topics, which got the next free numbers when they were decided (database tenancy in 0021, migrations in 0022).
 
