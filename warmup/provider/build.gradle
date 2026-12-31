@@ -1,6 +1,6 @@
 dependencies {
 	implementation project(':domain')
-	implementation platform('software.amazon.awssdk:bom:2.59.16')
+	implementation platform('software.amazon.awssdk:bom:2.61.7')
 	implementation 'software.amazon.awssdk:ecs'
 	implementation 'software.amazon.awssdk:elasticloadbalancingv2'
 	implementation 'software.amazon.awssdk:secretsmanager'
